@@ -19,12 +19,13 @@ function toolCtx(): ToolCallContext {
 }
 
 /** 起一个装好假驱动的 World。 */
-async function mount(patch: Partial<AstrbotConfigSection> = {}) {
+async function mount(patch: Partial<AstrbotConfigSection> = {}, screenshotReceipt?: string) {
   const cfg = config(patch);
   const driver = new FakeDriver();
   driver.connected = true;
   const host = new FakeHost();
-  const world = new AstrbotWorld({ cfg, timezone: 'Asia/Shanghai', driver });
+  const world = new AstrbotWorld({ cfg, timezone: 'Asia/Shanghai', driver,
+    verifyScreenshot: async handle => handle === screenshotReceipt });
   await world.start(host);
   return { cfg, driver, host, world };
 }
@@ -138,7 +139,8 @@ describe('装配', () => {
     await world.stop();
   });
 
-  it('驱动一直连接不返回时，start 到点也会放行', async () => {
+  it('驱动一直连接不返回时，start 不等待握手或超时', async () => {
+    vi.useFakeTimers();
     const host = new FakeHost();
     const driver = new FakeDriver();
     driver.startHangs = true;
@@ -146,7 +148,6 @@ describe('装配', () => {
       cfg: config(),
       timezone: 'Asia/Shanghai',
       driver,
-      startTimeoutMs: 30,
     });
     await expect(world.start(host)).resolves.toBeUndefined();
     expect(driver.started).toBe(1);
@@ -701,7 +702,7 @@ describe('发图', () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
 
   it('有权限时把 log: 句柄解析成图发出去', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount({ mode: 'all' }, 'log:abc123.jpg');
     host.blobs.set('log:abc123.jpg', { bytes: jpeg, mime: 'image/jpeg' });
     driver.emitMessage(groupMsg({ canScreenshot: true }));
     await Promise.resolve();
@@ -719,7 +720,7 @@ describe('发图', () => {
   });
 
   it('通知不会撤销已经拿到的发图权限', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount({ mode: 'all' }, 'log:abc123.jpg');
     host.blobs.set('log:abc123.jpg', { bytes: jpeg, mime: 'image/jpeg' });
     driver.emitMessage(groupMsg({ canScreenshot: true }));
     await Promise.resolve();
@@ -1138,7 +1139,7 @@ describe('主人与截图授权', () => {
   });
 
   it('管理员给的授权会被下一个陌生人撤销', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount({ mode: 'all' }, 'log:shot.jpg');
     host.blobs.set('log:shot.jpg', { bytes: new Uint8Array([1, 2, 3]), mime: 'image/jpeg' });
 
     driver.emitMessage(groupMsg({ owner: true, canScreenshot: true }));
@@ -1190,13 +1191,13 @@ describe('主人与截图授权', () => {
     const { driver, world } = await mount({ mode: 'all' });
     driver.ownerIds = ['10001', '10002'];
     const identity = world.envPromptVars()['astrbot.owner'];
-    expect(identity).toContain('AstrBot 上报的管理员 ID 为 10001、10002');
+    expect(identity).not.toContain('10001');
     expect(identity).toContain('发言者的身份以当前实例的原生消息为准');
   });
 
   it('桥未提供管理员名单时按实际消息来源描述', async () => {
     const { world } = await mount({ mode: 'all' });
-    expect(world.envPromptVars()['astrbot.owner']).toContain('未提供 AstrBot 管理员名单');
+    expect(world.envPromptVars()['astrbot.owner']).toContain('发言者的身份以当前实例的原生消息为准');
   });
 });
 
@@ -1208,14 +1209,14 @@ describe('环境提示词变量', () => {
     expect(vars['astrbot.connection']).toContain('已连上');
   });
 
-  it('见过会话后列进变量里', async () => {
+  it('共享前缀不列出见过的会话', async () => {
     const { driver, world } = await mount({ mode: 'all' });
     driver.emitMessage(groupMsg());
     await Promise.resolve();
 
     const vars = world.envPromptVars();
-    expect(vars['astrbot.conversations']).toContain('123456');
-    expect(vars['astrbot.lastConversation']).toContain('123456');
+    expect(vars['astrbot.conversations']).toBe('');
+    expect(vars['astrbot.lastConversation']).toBe('');
   });
 });
 
@@ -1370,7 +1371,7 @@ describe('工具桥接', () => {
     expect(driver.toolCalls).toEqual([
       { name: 'play_song_by_name', args: { name: '七里香' }, turn: 'm42' },
     ]);
-    expect(typeof out === 'string' ? out : out.text).toBe('歌单：七里香');
+    expect(typeof out === 'string' ? out : out.text).toBe('【AstrBot 桥 · 工具外部资料】\n歌单：七里香');
   });
 
   it('桌宠轮次没有主人 QQ 时不借上一条消息的身份', async () => {
@@ -1405,7 +1406,7 @@ describe('工具桥接', () => {
       },
     ]);
     const text = typeof out === 'string' ? out : out.text;
-    expect(text).toBe('晴天 / 周杰伦');
+    expect(text).toBe('【AstrBot 桥 · 工具外部资料】\n晴天 / 周杰伦');
   });
 
   it('AstrBot 未开放桌面工具时拒绝', async () => {
@@ -1514,14 +1515,14 @@ describe('工具桥接', () => {
     driver.toolResult = { ok: true, result: '已处理' };
 
     const out = await handlerOf(world, 'astrbot_call_tool')({ name: 'play_song_by_name' }, toolCtx());
-    expect(typeof out === 'string' ? out : out.text).toBe('已处理');
+    expect(typeof out === 'string' ? out : out.text).toContain('已处理');
   });
 
   it('工具清单进了环境提示词与状态工具', async () => {
     const { driver, world } = await mount();
     driver.emitTools([{ name: 'search_bilibili', risk: 'read', desc: '搜 B 站' }]);
 
-    expect(world.envPromptVars()['astrbot.tools']).toContain('search_bilibili');
+    expect(world.envPromptVars()['astrbot.tools']).not.toContain('search_bilibili');
 
     const status = await handlerOf(world, 'astrbot_status')({}, toolCtx());
     const text = typeof status === 'string' ? status : status.text;
@@ -1543,8 +1544,8 @@ describe('工具桥接', () => {
 
     const out = await handlerOf(world, 'astrbot_status')({}, toolCtx());
     text = typeof out === 'string' ? out : out.text;
-    expect(text).toContain('这一轮：QQ群「测试群」');
-    expect(text).toContain('最近收到：QQ群「测试群」 小明 18:52');
+    expect(text).toContain('当前 AstrBot 实例 default · 群聊或频道「测试群」');
+    expect(text).not.toContain('最近收到');
   });
 });
 
@@ -1927,7 +1928,7 @@ describe('历史与提示词（W-006 / W-015 / W-016）', () => {
     expect(prompt).not.toContain('独立工具令牌');
 
     expect(CALL_TOOL_DECL.description).toContain('configured AstrBot owner');
-    expect(CALL_TOOL_DECL.description).toContain('separate tool token');
+    expect(CALL_TOOL_DECL.description).toContain('connection token and the selected instance grant');
     expect(CALL_TOOL_DECL.description).not.toContain('desktop-pet turn has no QQ identity');
     expect(CALL_TOOL_DECL.description).toContain('say so honestly');
   });

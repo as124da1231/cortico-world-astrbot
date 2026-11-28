@@ -20,6 +20,7 @@ export interface ConnectionState extends PlatformState {
   modeApprovalPending: boolean;
   connectionError?: string;
   wsUrl: string;
+  activeWsUrl: string;
   tokenSet: boolean;
   includeTime: boolean;
   channelHint: boolean;

@@ -105,6 +105,11 @@ export class FakeDriver implements BridgeDriver {
   self?: { id?: string; name?: string };
   ownerIds: string[] = [];
   mode: 'full' | 'safe' = 'full';
+  modeRevision?: string;
+  historyId?: string;
+  pendingDelivery?: boolean;
+  instancePolicies?: boolean;
+  platformRoutes?: BridgeDriver['platformRoutes'];
   ownerTools = false;
   desktopSend = false;
   tts = { ready: false } as { ready: boolean; provider?: string };
@@ -121,6 +126,7 @@ export class FakeDriver implements BridgeDriver {
     args: Record<string, unknown>;
     turn: string;
     actor?: ToolActor;
+    instance?: string;
   }> = [];
   toolResult: ToolResult = { ok: true, result: 'ok' };
 
@@ -150,8 +156,10 @@ export class FakeDriver implements BridgeDriver {
     args: Record<string, unknown>,
     turn: string,
     actor?: ToolActor,
+    _umo?: string,
+    instance?: string,
   ): Promise<ToolResult> {
-    this.toolCalls.push({ name, args, turn, ...(actor ? { actor } : {}) });
+    this.toolCalls.push({ name, args, turn, ...(actor ? { actor } : {}), ...(instance ? { instance } : {}) });
     return this.toolResult;
   }
   async start(): Promise<void> {

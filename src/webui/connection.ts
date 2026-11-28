@@ -8,9 +8,7 @@
 import type { WebUiPanel, WebUiPanelContext } from 'cortico/web/shared/client-panel.ts';
 import { autoload, bridgeHeader, saveBar } from './shared.ts';
 import type { ConnectionState } from './types.ts';
-import { bridgeAddressError, bridgeCredentialError, LOCAL_BRIDGE_URL, usesRemotePlaintextBridge } from '../config.ts';
-
-const GROUP = 'world:astrbot';
+import { bridgeEndpoint, bridgeAddressError, bridgeCredentialError, LOCAL_BRIDGE_URL, usesRemotePlaintextBridge } from '../config.ts';
 
 function toggleRow(
   ctx: WebUiPanelContext,
@@ -287,7 +285,8 @@ function settingsCard(
     async () => {
       const url = wsUrl.trim();
       const addressError = url ? bridgeAddressError(url) : undefined;
-      const error = addressError ?? bridgeCredentialError(url, token.trim(), st.tokenSet && !clearToken);
+      const sameEndpoint = bridgeEndpoint(url) === bridgeEndpoint(st.wsUrl);
+      const error = addressError ?? bridgeCredentialError(url, token.trim(), st.tokenSet && !clearToken && sameEndpoint);
       if (error) throw new Error(error);
       const baseMs = Number.parseInt(base, 10);
       const maxMs = Number.parseInt(max, 10);
@@ -309,8 +308,11 @@ function settingsCard(
       const needsReconnect = bridgeCredentialChanged || url !== st.wsUrl
         || values['worlds.astrbot.reconnectBaseMs'] !== st.reconnectBaseMs
         || values['worlds.astrbot.reconnectMaxMs'] !== st.reconnectMaxMs;
-      await ctx.setConfig(GROUP, values);
-      if (bridgeCredentialChanged) await ctx.invoke('save-bridge-token', [bridgeCredential]);
+      await ctx.invoke('save-connection', [{
+        expectedUrl: st.wsUrl, expectedTokenSet: st.tokenSet, wsUrl: url, includeTime, channelHint,
+        reconnectBaseMs: values['worlds.astrbot.reconnectBaseMs'], reconnectMaxMs: values['worlds.astrbot.reconnectMaxMs'],
+        ...(bridgeCredentialChanged || !sameEndpoint ? { token: bridgeCredential } : {}),
+      }]);
       dirty.value = false;
       let result = '连接设置已保存';
       if (st.enabled && needsReconnect) {
@@ -376,6 +378,7 @@ export const connectionPanel: WebUiPanel = {
         if (state.enabled !== snapshot.enabled || state.mode !== snapshot.mode || state.modeApprovalPending !== snapshot.modeApprovalPending
           || state.instancePolicies !== snapshot.instancePolicies || state.modeSynced !== snapshot.modeSynced || state.switching !== snapshot.switching
           || state.connected !== snapshot.connected || state.ownerBound !== snapshot.ownerBound
+          || state.wsUrl !== snapshot.wsUrl || state.activeWsUrl !== snapshot.activeWsUrl || state.tokenSet !== snapshot.tokenSet
           || state.ownerTools !== snapshot.ownerTools || state.desktopSend !== snapshot.desktopSend
           || state.connectionError !== snapshot.connectionError
           || state.self?.name !== snapshot.self?.name || state.self?.id !== snapshot.self?.id
@@ -401,10 +404,13 @@ export const connectionPanel: WebUiPanel = {
         const endpoint = ui.h('div', 'astrbot-connection-identity');
         endpoint.append(
           ui.pill(!st.enabled ? '未启用' : st.connected ? '已连接' : '等待连接', st.connected ? 'on' : st.enabled ? 'plain' : 'off'),
-          ui.h('span', 'astrbot-endpoint', st.wsUrl || '尚未设置桥地址'),
+          ui.h('span', 'astrbot-endpoint', st.activeWsUrl || st.wsUrl || '尚未设置桥地址'),
         );
         summaryLine.append(endpoint, settings.retry);
         summary.append(ui.section('连接状态'), summaryLine);
+        if (st.connected && st.activeWsUrl && st.activeWsUrl !== st.wsUrl) {
+          summary.append(ui.msgline('新地址已保存，重新连接后生效。'));
+        }
         if (st.connectionError) summary.append(ui.msgline(st.connectionError, true));
         const layout = ui.h('div', 'astrbot-layout');
         const aside = ui.h('div', 'astrbot-connection-aside');

@@ -1,23 +1,46 @@
 import { describeTools, type WorldDefinition } from 'cortico/world.ts';
-import { ASTRBOT_DEFAULTS, type AstrbotConfigSection } from './config.ts';
+import { isScreenshotReceipt } from './screenshot-receipt.ts';
+import { bridgeEndpoint, ASTRBOT_DEFAULTS, type AstrbotConfigSection } from './config.ts';
+import type { BridgeMode } from './driver.ts';
 import {
   ASTRBOT_TOOL_DECLS,
   AstrbotWorld,
   CALL_TOOL_DECL,
 } from './world.ts';
 
+// ctx.restart() 会复用同一份配置对象创建新 World。工具表只在此次挂载间传递，配置文件不存模式。
+const remountModes = new WeakMap<AstrbotConfigSection, BridgeMode>();
+
 export const ASTRBOT: WorldDefinition<AstrbotConfigSection> = {
   id: 'astrbot',
   label: 'AstrBot',
   defaults: () => ({ ...ASTRBOT_DEFAULTS }),
   // 只构造，不连接：装配层会为未启用的 World 也调用一次 create。
-  create: (ctx) =>
-    new AstrbotWorld({
+  create: (ctx) => {
+    const saveConnection = (patch: Partial<AstrbotConfigSection>): void => {
+      const previous = { ...ctx.cfg };
+      try { ctx.persist(patch); }
+      catch (error) {
+        Object.assign(ctx.cfg, previous);
+        if (!Object.hasOwn(previous, 'tokenAddress')) delete ctx.cfg.tokenAddress;
+        throw error;
+      }
+    };
+    return new AstrbotWorld({
       cfg: ctx.cfg,
       timezone: ctx.timezone,
-      restart: () => ctx.restart(),
-      storeBridgeToken: (token) => ctx.persist({ token }),
-    }),
+      mountToolMode: remountModes.get(ctx.cfg),
+      restart: async (mode) => {
+        if (!mode) return ctx.restart();
+        remountModes.set(ctx.cfg, mode);
+        try { await ctx.restart(); }
+        finally { remountModes.delete(ctx.cfg); }
+      },
+      storeBridgeToken: (token) => saveConnection({ token, tokenAddress: bridgeEndpoint(ctx.cfg.wsUrl) }),
+      saveConnection,
+      verifyScreenshot: (handle, toolContext, since) => isScreenshotReceipt(ctx.dataDir, handle, toolContext, since),
+    });
+  },
   describe: {
     tools: describeTools([...ASTRBOT_TOOL_DECLS, CALL_TOOL_DECL], {
       astrbot_send_message: {

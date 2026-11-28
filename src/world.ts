@@ -9,12 +9,14 @@
  * - 构造函数只存配置，不建连接、不读密钥、不 await 任何外部资源。
  * - 连接只发生在 start(host)；连不上只写日志，绝不抛错。
  */
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { BlobInput, BlobRef, EventEnvelope, RunPhase, ToolCallContext, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { nowIso } from 'cortico/core/util.ts';
 import {
   ASTRBOT_CONFIG_GROUP,
   bridgeAddressError,
+  bridgeEndpoint,
   bridgeCredentialError,
   type AstrbotConfigSection,
 } from './config.ts';
@@ -82,12 +84,8 @@ export const SCREENSHOT_GRANT_MS = 120_000;
  */
 export const QQ_TURN_TTL_MS = 2 * 60_000;
 
-/**
- * 等桥完成首次连接的默认上限。到点先让 Coo 继续启动，驱动在后台继续重连；
- * 单个 World 不该把整条启动链拖死。
- */
-export const DEFAULT_START_TIMEOUT_MS = 12_000;
 const MAX_PENDING_QQ_MESSAGES = 64;
+const PENDING_MESSAGE_TIMEOUT_MS = 120_000;
 
 /** 从 ISO 时间里取 HH:MM；取不到就返回 --:--。 */
 function hhmm(iso: string | undefined): string {
@@ -113,6 +111,7 @@ export const MENTIONS_MAX = 10;
 function parseMentions(
   raw: unknown,
   allowAll: boolean,
+  numericOnly: boolean,
 ): { ok: true; list: string[] } | { ok: false; reason: string } {
   if (raw === undefined || raw === null) return { ok: true, list: [] };
   if (!Array.isArray(raw)) return { ok: false, reason: 'at 必须是平台用户 ID 数组，未发送。' };
@@ -136,8 +135,8 @@ function parseMentions(
       list.push('all');
       continue;
     }
-    if (!/^\d{5,20}$/.test(value)) {
-      return { ok: false, reason: `「${value}」不是有效用户 ID，at 只接受数字，未发送。` };
+    if (numericOnly ? !/^\d{5,20}$/.test(value) : !/^[^\s\u0000-\u001f\u007f<>]{1,160}$/u.test(value)) {
+      return { ok: false, reason: numericOnly ? 'QQ 成员 ID 只接受数字。' : 'at 必须使用当前平台的原生成员 ID。' };
     }
     list.push(value);
   }
@@ -150,11 +149,13 @@ export interface AstrbotWorldOptions {
   cfg: AstrbotConfigSection;
   timezone: string;
   storeBridgeToken?: (value: string) => void;
-  restart?: () => Promise<void>;
+  saveConnection?: (patch: Partial<AstrbotConfigSection>) => void;
+  verifyScreenshot?: (handle: string, ctx: ToolCallContext, since: number) => Promise<boolean>;
+  restart?: (mode?: BridgeMode) => Promise<void>;
+  /** 本次重新挂载应声明的工具；连接和调用仍需通过桥端校验。 */
+  mountToolMode?: BridgeMode;
   /** 测试用：换掉真实驱动。 */
   driver?: BridgeDriver;
-  /** 首次连接最多等多久；到点先继续启动，后台继续重连。 */
-  startTimeoutMs?: number;
   /** WebSocket 握手超时；0 表示不设。 */
   handshakeTimeoutMs?: number;
 }
@@ -299,7 +300,7 @@ export const CALL_TOOL_DECL: Omit<ToolDef, 'handler'> = {
     'call astrbot_status. There are two identity paths: in a QQ turn the tool runs with the ' +
     'identity of the person whose message started this turn, so admin-only tools are refused ' +
     'when a group member is talking. In a Coo conversation turn, it runs as the configured ' +
-    'AstrBot owner only after the bridge verifies the separate tool token. Execution-class tools ' +
+    'AstrBot owner only after the bridge validates the connection token and the selected instance grant. Execution-class tools ' +
     'require explicit authorization, an administrator identity, and an authorized connection. ' +
     'When a tool fails or is refused, say so honestly and do not ' +
     'pretend it succeeded.',
@@ -312,6 +313,7 @@ export const CALL_TOOL_DECL: Omit<ToolDef, 'handler'> = {
         type: 'string',
         description: 'Tool name exactly as listed in astrbot.tools.',
       },
+      instance_id: { type: 'string', description: 'Authorized AstrBot instance for desktop tools. Required when multiple instances grant access.' },
       args: {
         type: 'object',
         description: 'Arguments for that tool, following its own parameter description.',
@@ -329,13 +331,17 @@ export class AstrbotWorld implements World {
   private host?: WorldHost;
   private driver?: BridgeDriver;
   private connected = false;
+  private connectedAddress = '';
+  private currentHistoryScope?: string;
   private switching = false;
   private queueBusy = false;
-  private readonly incoming: BridgeMessage[] = [];
+  private readonly incoming: Array<{ message: BridgeMessage; done: (accepted: boolean) => void;
+    timer: ReturnType<typeof setTimeout> }> = [];
   private conversationGeneration = 0;
   private readonly pendingQq = new Set<number>();
   private settledQqCursor = 0;
-  private mountedToolMode?: BridgeMode;
+  private toolMode: BridgeMode;
+  private toolsMounted = false;
   private refreshingTools = false;
   private toolRefreshError?: string;
   /** 见过的会话，按出现顺序；给环境提示词和状态工具用。 */
@@ -359,6 +365,7 @@ export class AstrbotWorld implements World {
   private knownMsgConv = new Map<string, Conv | null>();
   /** 置位时刻；作为 onTurnEnded 万一没来时的兜底。 */
   private turnChannelAt = 0;
+  private turnStartedAt = 0;
   /** 这一轮最后投递的 QQ 会话；状态工具用。 */
   private turnConv?: Conv;
   /** 最近一条真正的人话消息；状态工具用来说清「最近一条从哪来」。 */
@@ -366,6 +373,7 @@ export class AstrbotWorld implements World {
 
   constructor(opts: AstrbotWorldOptions) {
     this.opts = opts;
+    this.toolMode = opts.mountToolMode ?? 'safe';
   }
 
   /**
@@ -386,46 +394,26 @@ export class AstrbotWorld implements World {
       ? '仅接入已授权的主人私聊。只能回复本轮私聊和读取该私聊资料。'
       : '每个实例有自己的模式、会话范围和唤醒规则，发送与工具权限由 AstrBot 校验。';
 
-    const convList =
-      safe || this.convs.size === 0
-        ? ''
-        : [...this.convs.values()]
-            .map((c) => `- ${this.channelName(c.channel)} ${c.kind === 'group' ? '群或频道' : '私聊'} UMO=${c.umo ?? c.id}`)
-            .join('\n');
-
-    const last = !safe && this.lastConv
-      ? `${this.channelName(this.lastConv.channel)} ${this.lastConv.kind === 'group' ? '群或频道' : '私聊'} UMO=${this.lastConv.umo ?? this.lastConv.id}`
-      : '';
-
-    const owners = safe ? [] : this.driver?.ownerIds ?? [];
-    const owner = owners.length
-      ? `AstrBot 上报的管理员 ID 为 ${owners.join('、')}。发言者的身份以当前实例的原生消息为准。`
-      : '桥未提供 AstrBot 管理员名单，按实际消息来源辨认发言者。';
-
-    const tools = !safe && this.toolList.length
-      ? this.toolList
-          .map((t) => {
-            const sig = t.sig ? `(${t.sig})` : '';
-            const flag = t.risk === 'write' ? '（会改变状态）' : '';
-            return `- ${t.name}${sig}${flag}：${t.desc ?? ''}`;
-          })
-          .join('\n')
-      : '（当前模式没有公布通用 AstrBot 工具。）';
+    const owner = '发言者的身份以当前实例的原生消息为准。';
+    // This prefix is shared. Scoped conversation and tool data come from the status tool.
+    const tools = safe ? '当前没有完整模式的工具。' : '完整模式下用 astrbot_status 查询当前身份可用的工具。';
 
     return {
       'astrbot.connection': connection,
       'astrbot.scope': scope,
-      'astrbot.self': this.driver?.self?.name ?? '',
+      'astrbot.self': '',
       'astrbot.owner': owner,
-      'astrbot.conversations': convList,
-      'astrbot.lastConversation': last,
+      'astrbot.conversations': '',
+      'astrbot.lastConversation': '',
       'astrbot.tools': tools,
     };
   }
 
   tools(): ToolDef[] {
     const chat = [this.sendMessageTool(), this.historyTool(), this.readComponentTool()];
-    return this.driver?.mode === 'full' ? [...chat, this.statusTool(), this.callToolDef()] : chat;
+    if (this.driver) this.toolsMounted = true;
+    const mode = this.opts.restart ? this.toolMode : this.driver?.mode;
+    return mode === 'full' ? [...chat, this.statusTool(), this.callToolDef()] : chat;
   }
 
   private platformState() {
@@ -446,11 +434,14 @@ export class AstrbotWorld implements World {
       modeKnown: !!this.driver?.modeRevision,
       instancePolicies: this.driver?.instancePolicies === true,
       modeSynced: this.connected && !!this.driver?.modeRevision,
+      queuedReceiptSupported: this.connected && this.driver?.pendingDelivery === true,
+      bridgeHistoryIdentified: this.connected && !!this.driver?.historyId,
       switching: this.switching || this.refreshingTools,
       modeApprovalPending: this.driver?.modeApprovalPending === true,
       connectionError: this.toolRefreshError ?? this.driver?.connectionError,
       ownerBound: this.driver?.ownerBound === true,
       wsUrl: cfg.wsUrl && !bridgeAddressError(cfg.wsUrl.trim()) ? cfg.wsUrl : '',
+      activeWsUrl: this.connected ? this.connectedAddress : '',
       tokenSet: !!cfg.token,
       includeTime: cfg.includeTime !== false,
       channelHint: cfg.channelHint !== false,
@@ -485,6 +476,28 @@ export class AstrbotWorld implements World {
         if (panel === 'platforms' && method === 'state') return this.platformState();
         if (panel === 'connection') {
           if (method === 'state') return this.connectionState();
+          if (method === 'save-connection') {
+            const draft = args[0] as Record<string, unknown> | undefined;
+            if (!draft || !this.opts.saveConnection) throw new Error('当前部署无法保存连接设置');
+            const cfg = this.opts.cfg;
+            const visibleUrl = bridgeEndpoint(cfg.wsUrl) ? cfg.wsUrl : '';
+            if (draft.expectedUrl !== visibleUrl || draft.expectedTokenSet !== !!cfg.token) throw new Error('连接设置已经变化，请刷新后再保存');
+            if (typeof draft.wsUrl !== 'string' || typeof draft.includeTime !== 'boolean' || typeof draft.channelHint !== 'boolean'
+              || draft.token !== undefined && typeof draft.token !== 'string'
+              || !Number.isInteger(draft.reconnectBaseMs) || !Number.isInteger(draft.reconnectMaxMs)) throw new Error('连接设置格式无效');
+            const address = draft.wsUrl.trim();
+            const endpoint = bridgeEndpoint(address);
+            const canReuse = endpoint === bridgeEndpoint(cfg.wsUrl) && (cfg.tokenAddress === undefined || cfg.tokenAddress === endpoint);
+            const token = typeof draft.token === 'string' ? draft.token.trim() : canReuse ? cfg.token : '';
+            const issue = (address ? bridgeAddressError(address) : undefined) ?? bridgeCredentialError(address, token);
+            if (issue) throw new Error(issue);
+            const base = draft.reconnectBaseMs as number;
+            const max = draft.reconnectMaxMs as number;
+            if (base < 200 || base > 60_000 || max < 1000 || max > 600_000 || base > max) throw new Error('重连间隔超出范围');
+            this.opts.saveConnection({ wsUrl: address, token, tokenAddress: endpoint,
+              includeTime: draft.includeTime, channelHint: draft.channelHint, reconnectBaseMs: base, reconnectMaxMs: max });
+            return { saved: true };
+          }
           if (method === 'save-bridge-token') {
             if (typeof args[0] !== 'string') throw new Error('桥接令牌格式无效');
             if (!this.opts.storeBridgeToken) throw new Error('当前部署无法保存桥接令牌');
@@ -496,7 +509,7 @@ export class AstrbotWorld implements World {
           }
           if (method === 'reconnect') {
             if (this.opts.cfg.enabled === false || !this.opts.restart) throw new Error('AstrBot World 当前未启用');
-            if (this.switching || this.queueBusy || this.turnChannel) throw new Error('请等当前 QQ 处理结束后重连');
+            if (this.refreshingTools || this.switching || this.queueBusy || this.turnChannel) throw new Error('请等当前 QQ 处理结束后重连');
             await this.opts.restart();
             return { restarted: true };
           }
@@ -532,20 +545,26 @@ export class AstrbotWorld implements World {
 
   async start(host: WorldHost): Promise<void> {
     this.host = host;
-    this.mountedToolMode = undefined;
+    this.toolMode = this.opts.mountToolMode ?? 'safe';
+    this.toolsMounted = false;
     this.refreshingTools = false;
     this.toolRefreshError = undefined;
     const cfg = this.opts.cfg;
+    if (cfg.token && cfg.tokenAddress === undefined && bridgeEndpoint(cfg.wsUrl) && this.opts.saveConnection) {
+      try { this.opts.saveConnection({ tokenAddress: bridgeEndpoint(cfg.wsUrl) }); }
+      catch { host.log.warn('未能保存桥接令牌的地址绑定'); }
+    }
 
     const driver =
       this.opts.driver ??
       new AstrbotBridgeDriver({
         wsUrl: cfg.wsUrl,
-        token: cfg.token,
-        capabilities: {
+        token: cfg.tokenAddress === undefined || cfg.tokenAddress === bridgeEndpoint(cfg.wsUrl) ? cfg.token : '',
+        getCapabilities: () => ({
           images: this.acceptsImages(host), message_segments: true, component_media: true,
-          component_audio: true, message_delivery_ack: true, multi_platform: true, instance_policies: true,
-        },
+          component_audio: true, message_delivery_ack: true, message_delivery_queue: true,
+          multi_platform: true, instance_policies: true,
+        }),
         requireModeSync: true,
         acceptMode: mode => this.acceptModeForMountedTools(mode),
         reconnectBaseMs: cfg.reconnectBaseMs,
@@ -554,11 +573,15 @@ export class AstrbotWorld implements World {
         log: host.log,
       });
     this.driver = driver;
+    this.connectedAddress = cfg.wsUrl;
     this.connected = driver.connected;
 
     driver.onState((connected) => {
       if (this.driver !== driver) return;
       if (!connected) this.invalidateQueue();
+      else if (driver.modeRevision && this.connectedAddress && !bridgeAddressError(this.connectedAddress)) {
+        this.updateHistoryScope(driver);
+      }
       this.connected = connected;
       void this.pushState(connected);
     });
@@ -566,16 +589,19 @@ export class AstrbotWorld implements World {
       if (driver.modeRevision && !msg.notice) {
         if (!this.connected || this.incoming.length >= MAX_PENDING_QQ_MESSAGES
           || (driver.mode === 'safe' && msg.conv.kind !== 'private')) return false;
-        this.incoming.push(msg);
-        this.drainIncoming();
-      } else if (driver.mode !== 'safe') void this.onBridgeMessage(msg);
+        return this.enqueueMessage(msg, driver.pendingDelivery === true);
+      }
+      if (driver.mode !== 'safe') void this.onBridgeMessage(msg);
+      return false;
     });
     // 桥会带上它记得的会话（含重启前恢复的），主动发送要靠这份清单。
     driver.onReady?.((convs) => {
+      if (this.driver !== driver) return;
+      if (!this.opts.driver || driver.modeRevision) this.updateHistoryScope(driver);
       for (const conv of convs) {
         if (conv.kind !== 'group' && conv.kind !== 'private') continue;
         if (!conv.id || !conv.umo) continue;
-        this.convs.set(this.convKey(conv), conv);
+        this.rememberConv(conv);
       }
     });
     // 桥在握手后、以及配置变了都会重推这份清单。
@@ -602,7 +628,7 @@ export class AstrbotWorld implements World {
               senderKey: this.id,
               meta: { kind: 'tools' },
             },
-            { trigger: 'piggyback' },
+            { deliver: false },
           )
           .catch((err: unknown) => {
             host.log.warn('工具清单通知投递失败', { error: String(err) });
@@ -627,24 +653,46 @@ export class AstrbotWorld implements World {
         });
     });
 
-    // 连不上不抛错，也不无限等：桥没起来或握手卡住都不该拖垮整个装配。
-    // 到点后驱动仍在后台重连，连上会通过 onState 把状态推回来。
-    await this.waitDriverStart(driver, this.opts.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS);
-    if (this.driver !== driver) return;
-    this.connected = driver.connected;
-    this.mountedToolMode = driver.connected && driver.mode === 'full' ? 'full' : 'safe';
+    // Coo 会等 World.start 完成才启动本机会话。握手和重连由驱动在后台完成。
+    void Promise.resolve().then(() => {
+      if (this.driver === driver) return driver.start();
+    }).catch(() => {
+      if (this.driver === driver) host.log.warn('连接 AstrBot 桥失败');
+    });
+  }
+
+  private updateHistoryScope(driver: BridgeDriver): void {
+    const endpoint = bridgeEndpoint(this.connectedAddress);
+    if (!endpoint) return;
+    const scope = createHash('sha256').update(JSON.stringify([endpoint, driver.historyId ?? null])).digest('hex');
+    if (this.currentHistoryScope && scope !== this.currentHistoryScope) {
+      this.convs.clear();
+      this.knownMsgConv.clear();
+      this.lastConv = undefined;
+      this.lastInbound = undefined;
+    }
+    this.currentHistoryScope = scope;
   }
 
   private acceptModeForMountedTools(mode: BridgeMode): boolean {
     const restart = this.opts.restart;
-    if (!restart || this.mountedToolMode === undefined || this.mountedToolMode === mode) return true;
+    if (!this.toolsMounted || !restart) {
+      this.toolMode = mode;
+      return true;
+    }
+    if (this.toolMode === mode) return true;
     if (!this.refreshingTools) {
       this.refreshingTools = true;
       this.toolRefreshError = undefined;
+      const driver = this.driver;
       // 原版 Coo 在 World 挂载时重建主会话的工具表，保留已聊过的内容。
-      void Promise.resolve().then(restart).catch(() => {
-        this.toolRefreshError = 'Coo 未能刷新桥接工具，请重新连接后再试。';
-      }).finally(() => { this.refreshingTools = false; });
+      void Promise.resolve().then(() => {
+        if (this.driver === driver) return restart(mode);
+      }).catch(() => {
+        if (this.driver === driver) this.toolRefreshError = 'Coo 未能刷新桥接工具，请重新连接后再试。';
+      }).finally(() => {
+        if (this.driver === driver) this.refreshingTools = false;
+      });
     }
     return false;
   }
@@ -667,7 +715,10 @@ export class AstrbotWorld implements World {
   private invalidateQueue(): void {
     const hadQqTurn = this.turnChannel === 'qq';
     this.conversationGeneration++;
-    this.incoming.length = 0;
+    for (const item of this.incoming.splice(0)) {
+      clearTimeout(item.timer);
+      item.done(false);
+    }
     this.queueBusy = false;
     this.clearTurn();
     if (hadQqTurn) this.turnChannel = 'qq'; // Until idle, deny desktop fallback for the invalidated QQ turn.
@@ -678,16 +729,31 @@ export class AstrbotWorld implements World {
     this.pendingQq.clear();
   }
 
+  private enqueueMessage(message: BridgeMessage, pendingDelivery: boolean): Promise<boolean> {
+    return new Promise(done => {
+      const timer = setTimeout(() => {
+        const at = this.incoming.findIndex(item => item.done === done);
+        if (at >= 0) this.incoming.splice(at, 1);
+        done(false);
+      }, pendingDelivery ? PENDING_MESSAGE_TIMEOUT_MS : 1500);
+      this.incoming.push({ message, done, timer });
+      this.drainIncoming();
+    });
+  }
+
   private drainIncoming(): void {
     if (this.queueBusy || this.switching || !this.connected) return;
     const next = this.incoming.shift();
     if (!next) return;
+    clearTimeout(next.timer);
     this.queueBusy = true;
     const generation = this.conversationGeneration;
-    void this.onBridgeMessage(next).then(queued => {
+    void this.onBridgeMessage(next.message).then(queued => {
+      next.done(queued === true);
       if (!queued && generation === this.conversationGeneration) this.finishIncoming();
     }, error => {
-      this.host?.log.warn('QQ 消息处理失败', { error: String(error) });
+      next.done(false);
+      this.host?.log.warn('AstrBot 消息处理失败', { error: String(error) });
       if (generation === this.conversationGeneration) this.finishIncoming();
     });
   }
@@ -695,34 +761,6 @@ export class AstrbotWorld implements World {
   private finishIncoming(): void {
     this.queueBusy = false;
     this.drainIncoming();
-  }
-
-  /** 等首次连接，但最多等 timeoutMs；超时只记日志，不终止后台重连。 */
-  private async waitDriverStart(driver: BridgeDriver, timeoutMs: number): Promise<void> {
-    const limit = Math.max(1, timeoutMs);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), limit);
-    });
-    const started = driver
-      .start()
-      .then(() => true)
-      .catch((err: unknown) => {
-        this.host?.log.warn('连接 AstrBot 桥失败', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        return true;
-      });
-    try {
-      const ok = await Promise.race([started, timedOut]);
-      if (!ok) {
-        this.host?.log.warn('连接 AstrBot 桥超时，先继续启动，后台继续重连', {
-          timeoutMs: limit,
-        });
-      }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
   }
 
   async stop(): Promise<void> {
@@ -781,6 +819,7 @@ export class AstrbotWorld implements World {
     const first = this.turnChannel !== 'qq';
     this.turnChannel = 'qq';
     this.turnChannelAt = Date.now();
+    this.turnStartedAt = this.turnChannelAt;
     // 会话、消息 id、时间都只从人话取；通知不能当发送目标或工具身份。
     this.turnConv = convOfEvent(lastHuman);
     this.turnMsgId = String(lastHuman.meta?.message_id ?? '');
@@ -802,6 +841,7 @@ export class AstrbotWorld implements World {
     this.turnMsgId = '';
     this.turnMultiConv = false;
     this.turnChannelAt = 0;
+    this.turnStartedAt = 0;
   }
 
   /** 一轮结束：下一次只有非 QQ 输入时，QQ 出口就该关上。 */
@@ -890,6 +930,7 @@ export class AstrbotWorld implements World {
       if (!msg.conv.umo || msg.umoInvalid || msg.convMismatch) return false;
       msg.conv.channel = channel;
     }
+    if (this.currentHistoryScope) msg.conv.historyScope = this.currentHistoryScope;
     if (msg.convMismatch) {
       this.host?.log.warn('AstrBot 帧 UMO 与 conv 不一致，已按 UMO 处理', {
         umo: msg.umo,
@@ -992,6 +1033,7 @@ export class AstrbotWorld implements World {
             channel,
             ...(senderId ? { platformSenderId: senderId } : {}),
             bridgeGeneration: generation,
+            ...(msg.conv.historyScope ? { bridgeHistoryScope: msg.conv.historyScope } : {}),
             ...(msg.conv.umo || msg.umo ? { umo: msg.conv.umo ?? msg.umo } : {}),
             conv: {
               ...(msg.conv.umo || msg.umo ? { umo: msg.conv.umo ?? msg.umo } : {}),
@@ -1022,7 +1064,7 @@ export class AstrbotWorld implements World {
               ? { trigger: 'flush' }
               : undefined,
       ).then(async (event) => {
-        if (isNotice) return false;
+        if (isNotice || event.contextDelivery === 'archive-only') return false;
         if (event.cursor > this.settledQqCursor) {
           if (generation !== this.conversationGeneration) {
             await host.withdrawPending?.(event.cursor);
@@ -1046,6 +1088,7 @@ export class AstrbotWorld implements World {
       if (!event || event.type !== 'astrbot.message') continue;
       const c = convOfEvent(event);
       if (!c) continue;
+      if (conv.historyScope !== undefined && c.historyScope !== conv.historyScope) continue;
       const same = c.umo && conv.umo ? c.umo === conv.umo : c.kind === conv.kind && c.id === conv.id;
       if (!same) continue;
       if (String(event.meta?.message_id ?? '') !== ref) continue;
@@ -1090,7 +1133,7 @@ export class AstrbotWorld implements World {
           ? '与 AstrBot 的桥已连上，已获授权的平台实例可以收发消息。'
           : '与 AstrBot 的桥断开了，正在重连。',
         senderKey: this.id,
-      })
+      }, { deliver: false })
       .catch((err: unknown) => {
         host.log.warn('连接状态事件投递失败', { error: String(err) });
       });
@@ -1117,6 +1160,7 @@ export class AstrbotWorld implements World {
         // 过期的 QQ 轮次直接拒绝，不借上一条 QQ 消息，也不回退 owner。
         let turn = '';
         let actor: ToolActor | undefined;
+        const instance = typeof raw.instance_id === 'string' ? raw.instance_id.trim() : '';
         const startedActive = this.qqTurnActive();
         if (startedActive) {
           if (!this.turnMsgId) {
@@ -1124,6 +1168,9 @@ export class AstrbotWorld implements World {
               text: '这一轮没有可执行工具的人话消息（只有 QQ 通知），工具没有执行。',
               failed: true,
             };
+          }
+          if (instance && instance !== this.turnConv?.umo?.split(':', 1)[0]) {
+            return { text: '平台轮次只可使用当前机器人实例的工具身份。', failed: true };
           }
           // 长工具链靠这里续期；调用返回后再补一次，见下方。
           this.touchTurn();
@@ -1139,9 +1186,18 @@ export class AstrbotWorld implements World {
             return { text: '请在 AstrBot 管理页授权对应实例的桌面主人工具。', failed: true };
           }
         }
-        const res = await driver.callTool(name, args, turn, actor, this.turnConv?.umo);
+        const target = startedActive ? undefined : instance || undefined;
+        if (target && !driver.platformRoutes?.some(route => route.id === target && route.desktopOwner === true)) {
+          return { text: '没有已授权的桌面执行实例，请在 AstrBot 中核对该实例的主人工具权限。', failed: true };
+        }
+        const generation = this.conversationGeneration;
+        const res = await driver.callTool(name, args, turn, actor, this.turnConv?.umo, target);
+        if (res.ok && (generation !== this.conversationGeneration || driver !== this.driver || ctx.signal?.aborted)) {
+          return { text: '工具已回执，原调用的桥接上下文已失效。', failed: true };
+        }
         // 调用开始时还 active：工具耗时再长也不把它误判成过期（过期轮次不复活）。
         if (startedActive) this.turnChannelAt = Date.now();
+        if (res.uncertain) return { text: `工具 ${name} 的结果未确认，可能已执行，请先核对结果。`, failed: true };
         if (!res.ok) {
           // T-004：桥把中文说明放 note、稳定错误码放 error；优先说人话，code 附在括号里。
           const note = res.note;
@@ -1160,7 +1216,7 @@ export class AstrbotWorld implements World {
   private sendMessageTool(): ToolDef {
     return {
       ...ASTRBOT_TOOL_DECLS[0],
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         if (this.switching || this.turnMultiConv || (this.queueBusy && !this.qqTurnActive())) {
           return { text: this.turnMultiConv ? '本轮包含多个 QQ 会话，请按原会话重试。' : '本轮没有可用的 QQ 发送授权。', failed: true };
         }
@@ -1232,7 +1288,7 @@ export class AstrbotWorld implements World {
         if (conv.channel && conv.channel !== 'qq' && Array.isArray(args.at) && args.at.includes('all')) {
           return { text: '该平台只允许点名具体成员。', failed: true };
         }
-        const at = parseMentions(args.at, this.opts.cfg.allowAtAll === true);
+        const at = parseMentions(args.at, this.opts.cfg.allowAtAll === true, !conv.channel || conv.channel === 'qq');
         if (!at.ok) return { text: at.reason, failed: true };
         if (voice && at.list.length > 0) {
           return { text: '语音和 @ 不能是同一条消息，未发送。', failed: true };
@@ -1250,8 +1306,21 @@ export class AstrbotWorld implements World {
             };
           }
           const blob = this.host?.blob(handle) ?? null;
-          if (!blob) {
-            return { text: `找不到附件 ${handle}：句柄可能写错了，或者这份附件已经被清理。`, failed: true };
+          if (!blob) return { text: '找不到附件，或这份附件已经被清理。', failed: true };
+          if (!blob.mime.startsWith('image/')) return { text: '附件不是图片。', failed: true };
+          const turn = this.turnMsgId;
+          const generation = this.conversationGeneration;
+          const isReceivedImage = this.host?.store.range({ source: this.id, origin: 'external', limit: 1000 }).some(event => {
+            const source = convOfEvent(event);
+            return source?.umo === conv.umo && source?.historyScope === this.currentHistoryScope
+              && event.blobs?.some(blob => blob.handle === handle && blob.mime.startsWith('image/'));
+          });
+          if (!isReceivedImage && !(await this.opts.verifyScreenshot?.(handle, ctx, this.turnStartedAt))) {
+            return { text: '请用本会话的图片，或先调用 pet_cua_screenshot，并用本轮收到的截图回执。', failed: true };
+          }
+          if (generation !== this.conversationGeneration || turn !== this.turnMsgId || !this.mayScreenshot(conv)
+            || driver !== this.driver || ctx.signal?.aborted) {
+            return { text: '图像授权已失效。', failed: true };
           }
           if (blob.bytes.byteLength > MAX_IMAGE_BYTES) {
             return {
@@ -1405,19 +1474,25 @@ export class AstrbotWorld implements World {
       || (this.modeFor(this.qqTurnActive() ? this.turnConv : undefined) === 'safe' && (!this.qqTurnActive() || this.turnConv?.kind !== 'private'))) {
       return { error: '无法确认本轮的 AstrBot 读取授权。' };
     }
-    return this.pickConv(args, { bound: this.qqTurnActive() ? this.turnConv : undefined });
+    const picked = this.pickConv(args, { bound: this.qqTurnActive() ? this.turnConv : undefined });
+    if (!picked.conv || !this.currentHistoryScope) return picked;
+    return { conv: { ...picked.conv, historyScope: this.currentHistoryScope } };
   }
 
   private async authorizeRead(conv: Conv): Promise<boolean> {
     const driver = this.driver;
-    if (!driver?.modeRevision) return true;
-    if (!driver.connected || !conv.umo) return false;
+    if (!driver?.connected || !this.connected) return false;
+    // A connected driver without a revision denotes an explicitly injected legacy/test driver.
+    if (!driver.modeRevision) return !this.currentHistoryScope && driver === this.opts.driver;
+    if (!conv.umo) return false;
     const turn = this.qqTurnActive() ? this.turnMsgId : '';
     const revision = driver.modeRevision;
+    const generation = this.conversationGeneration;
     const actor = turn ? undefined : this.ownerActor(driver);
     if (!turn && !actor) return false;
     const reply = await driver.callTool('cortico_authorize_history', { umo: conv.umo }, turn, actor, turn ? conv.umo : undefined);
-    return reply.ok && driver === this.driver && driver.modeRevision === revision && !this.switching
+    return reply.ok && this.connected && driver === this.driver && driver.modeRevision === revision
+      && generation === this.conversationGeneration && !this.switching
       && (!turn || (this.qqTurnActive() && this.turnMsgId === turn && this.turnConv?.umo === conv.umo));
   }
 
@@ -1437,7 +1512,7 @@ export class AstrbotWorld implements World {
       return `已读取，内容见随本次调用返回的 ${service} 外部资料。`;
     }
     const header = service === 'QQ' ? QQ_EXTERNAL_DATA_HEADER : '【AstrBot 桥 · ' + service + ' 外部资料】';
-    const reply = kind === 'qq' ? `${header}\n${text}` : text;
+    const reply = kind === 'qq' ? `${header}\n${text}` : `【AstrBot 桥 · 工具外部资料】\n${text}`;
     return blobs.length ? { text: reply, blobs } : reply;
   }
 
@@ -1566,7 +1641,19 @@ export class AstrbotWorld implements World {
   private statusTool(): ToolDef {
     return {
       ...ASTRBOT_TOOL_DECLS[1],
-      handler: async () => {
+      handler: async (_args, ctx) => {
+        if (this.switching || this.turnMultiConv || this.turnExpired() || (this.queueBusy && !this.qqTurnActive())
+          || this.modeFor(this.qqTurnActive() ? this.turnConv : undefined) !== 'full') {
+          return { text: '当前轮次没有查看 AstrBot 状态的权限。', failed: true };
+        }
+        const active = this.qqTurnActive() ? this.turnConv : undefined;
+        if (active) {
+          const instance = active.umo?.split(':', 1)[0] ?? '';
+          const tools = this.toolList.map(t => `- ${t.name}${t.sig ? `(${t.sig})` : ''}：${t.desc ?? ''}`);
+          const name = active.name ?? active.id;
+          return this.externalRead(ctx, [`当前 AstrBot 实例 ${instance} · ${active.kind === 'private' ? '私聊' : '群聊或频道'}「${name}」`,
+            '工具按当前发件人及 AstrBot 配置授权。', ...tools].join('\n'), active);
+        }
         const cfg = this.opts.cfg;
         const lines: string[] = [];
         if (EXTENSION_VERSION) lines.push(`版本：${EXTENSION_VERSION}`);
@@ -1611,11 +1698,13 @@ export class AstrbotWorld implements World {
         else if (selfId) identity = selfId;
         lines.push(`桥自报的身份：${identity}`);
         lines.push('消息范围：由 AstrBot 插件控制。');
+        const desktop = this.driver?.platformRoutes?.filter(route => route.desktopOwner === true) ?? [];
+        if (desktop.length) lines.push('桌面工具执行实例：' + desktop.map(route => route.id).join('、'));
         const owners = this.driver?.ownerIds ?? [];
         lines.push(`AstrBot 管理员：${owners.length ? owners.join('、') : '（未收到）'}`);
         lines.push(
           this.toolList.length
-            ? `可用工具（${this.toolList.length}）：${this.toolList.map((t) => t.name).join('、')}`
+            ? `可用工具（${this.toolList.length}）：\n${this.toolList.map(t => `- ${t.name}${t.sig ? `(${t.sig})` : ''}：${t.desc ?? ''}`).join('\n')}`
             : '可用工具：桥那边一个都没启用',
         );
         if (this.convs.size === 0) {
@@ -1626,7 +1715,7 @@ export class AstrbotWorld implements World {
             lines.push(`- ${c.kind === 'group' ? '群' : '私聊'}「${c.name ?? c.id}」id=${c.id}`);
           }
         }
-        return lines.join('\n');
+        return this.externalRead(ctx, lines.join('\n'), undefined, [], 'astrbot-tool');
       },
     };
   }

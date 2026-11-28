@@ -23,6 +23,8 @@ export interface Conv {
    * 新桥必带；旧帧缺失时退回 kind:id。
    */
   umo?: string;
+  /** Assigned locally by the World after the handshake. */
+  historyScope?: string;
   kind: ConvKind;
   id: string;
   channel?: BridgeChannel;
@@ -39,6 +41,7 @@ export interface PlatformRoute {
   name?: string;
   enabled: boolean;
   ownerBound: boolean;
+  desktopOwner?: boolean;
   mode?: BridgeMode;
   astrbotEnabled?: boolean;
   replyTextOnly?: boolean;
@@ -51,6 +54,7 @@ function readPlatformRoutes(raw: unknown): PlatformRoute[] | undefined {
     entry && typeof entry.id === 'string' && typeof entry.channel === 'string' && entry.channel.length > 0 &&
     (entry.adapterType === undefined || typeof entry.adapterType === 'string') &&
     (entry.name === undefined || typeof entry.name === 'string') &&
+    (entry.desktopOwner === undefined || typeof entry.desktopOwner === 'boolean') &&
     (entry.mode === undefined || entry.mode === 'safe' || entry.mode === 'full') &&
     (entry.astrbotEnabled === undefined || typeof entry.astrbotEnabled === 'boolean') &&
     (entry.replyTextOnly === undefined || typeof entry.replyTextOnly === 'boolean') &&
@@ -148,6 +152,7 @@ export interface ToolActor {
 
 /** 一次工具调用的回执。 */
 export interface ToolResult {
+  uncertain?: boolean;
   ok: boolean;
   /** ok 为 true 时的结果文本。 */
   result?: string;
@@ -179,6 +184,8 @@ export interface BridgeDriver {
   readonly connected: boolean;
   readonly mode?: BridgeMode;
   readonly modeRevision?: string;
+  readonly historyId?: string;
+  readonly pendingDelivery?: boolean;
   changeMode?(mode: BridgeMode): Promise<void>;
   readonly self?: { id?: string; name?: string };
   /** 桥报来的管理员 QQ 号；空数组表示还没收到。 */
@@ -194,7 +201,7 @@ export interface BridgeDriver {
   readonly tts: BridgeTtsInfo;
   /** 桥那边启用的工具清单；桥没连上时是上一次收到的。 */
   readonly tools: ToolInfo[];
-  onMessage(cb: (m: BridgeMessage) => void | false): void;
+  onMessage(cb: (m: BridgeMessage) => void | false | Promise<boolean>): void;
   onNotice(cb: (n: BridgeNotice) => void): void;
   onState(cb: (connected: boolean) => void): void;
   /** 桥握手时自报记得的会话（含重启前恢复的），用于主动发送。 */
@@ -212,6 +219,7 @@ export interface BridgeDriver {
     turn: string,
     actor?: ToolActor,
     umo?: string,
+    instance?: string,
   ): Promise<ToolResult>;
 }
 
@@ -220,6 +228,7 @@ export interface BridgeDriverOptions {
   token?: string;
   /** 握手时自报的能力；桥据此决定要不要把图片传过来。 */
   capabilities?: Record<string, boolean>;
+  getCapabilities?: () => Record<string, boolean>;
   requireModeSync?: boolean;
   /** 返回 false 时，让服务端等下一次 World 挂载后再确认这一代模式。 */
   acceptMode?: (mode: BridgeMode) => boolean;
@@ -291,15 +300,18 @@ const AUTH_REJECT_CODES: ReadonlySet<number> = new Set([4002, 4003, 4004, 4401, 
 export class AstrbotBridgeDriver implements BridgeDriver {
   private readonly opts: BridgeDriverOptions;
   private readonly log: Logger;
+  historyId?: string;
+  pendingDelivery = false;
   private ws?: WebSocket;
   private stopped = true;
   private backoffMs: number;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private heartbeat?: ReturnType<typeof setInterval>;
   private lastActivity = 0;
+  private lastAdvertisedImages?: boolean;
   private ridSeq = 0;
   private pending = new Map<string, PendingSend>();
-  private messageCbs: Array<(m: BridgeMessage) => void | false> = [];
+  private messageCbs: Array<(m: BridgeMessage) => void | false | Promise<boolean>> = [];
   private noticeCbs: Array<(n: BridgeNotice) => void> = [];
   private stateCbs: Array<(connected: boolean) => void> = [];
   private toolsCbs: Array<(tools: ToolInfo[]) => void> = [];
@@ -367,7 +379,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
     if (error) pending.reject(new Error(error)); else pending.resolve();
   }
 
-  onMessage(cb: (m: BridgeMessage) => void | false): void {
+  onMessage(cb: (m: BridgeMessage) => void | false | Promise<boolean>): void {
     this.messageCbs.push(cb);
   }
 
@@ -394,6 +406,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
     turn: string,
     actor?: ToolActor,
     umo?: string,
+    instance?: string,
   ): Promise<ToolResult> {
     return new Promise((resolve) => {
       const ws = this.ws;
@@ -409,12 +422,12 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       const timeout = this.opts.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
       const timer = setTimeout(() => {
         this.pendingTools.delete(rid);
-        resolve({ ok: false, error: `工具 ${name} 在 ${timeout}ms 内没有回执` });
+        resolve({ ok: false, uncertain: true, error: `工具 ${name} 在 ${timeout}ms 内没有回执` });
       }, timeout);
       this.pendingTools.set(rid, { resolve, timer });
       try {
         ws.send(JSON.stringify({ t: 'tool', rid, name, args, turn, umo,
-          modeRevision: this.modeRevision, ...(actor ? { actor } : {}) }));
+          modeRevision: this.modeRevision, ...(actor ? { actor } : {}), ...(instance ? { instance } : {}) }));
       } catch (err) {
         clearTimeout(timer);
         this.pendingTools.delete(rid);
@@ -544,6 +557,8 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       return;
     }
     const handshakeMs = this.opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.historyId = undefined;
+    this.pendingDelivery = false;
     this.ownerTools = false;
     this.desktopSend = false;
     this.ownerBound = false;
@@ -591,6 +606,8 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       // 退避不在这里重置：open 只说明 TCP/Upgrade 成功，token/版本错的连接
       // 也是 open 之后才被桥用 4003/4004 拒绝。重置放在收到首个 ready 时。
       this.log.info('已连上 AstrBot 桥');
+      const capabilities = this.opts.getCapabilities?.() ?? this.opts.capabilities ?? {};
+      this.lastAdvertisedImages = capabilities.images;
       try {
         // 凭据仅通过 Upgrade 请求头发送。
         ws.send(
@@ -598,7 +615,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
             t: 'hello',
             v: 3,
             name: 'Cortico',
-            capabilities: this.opts.capabilities ?? {},
+            capabilities,
           }),
         );
       } catch (err) {
@@ -772,6 +789,13 @@ export class AstrbotBridgeDriver implements BridgeDriver {
 
     // 旧桥的心跳只刷新活跃时间。新版心跳还同步 AstrBot 的实例列表。
     if (t === 'tick') {
+      if (this.connected && this.opts.getCapabilities) {
+        const images = this.opts.getCapabilities().images === true;
+        if (images !== this.lastAdvertisedImages) {
+          this.ws?.send(JSON.stringify({ t: 'media-capabilities', images }));
+          this.lastAdvertisedImages = images;
+        }
+      }
       if (typeof frame.modeApprovalPending === 'boolean') this.modeApprovalPending = frame.modeApprovalPending;
       if (Array.isArray(frame.platformRoutes)) this.platformRoutes = readPlatformRoutes(frame.platformRoutes);
       return;
@@ -857,6 +881,8 @@ export class AstrbotBridgeDriver implements BridgeDriver {
         if (!this.acceptModeOffer(frame.mode, frame.modeRevision)) return;
       }
       this.connectionError = undefined;
+      this.historyId = typeof frame.historyId === 'string' && /^[0-9a-f]{32}$/.test(frame.historyId) ? frame.historyId : undefined;
+      this.pendingDelivery = frame.pendingDelivery === true;
       this.ownerTools = frame.ownerTools === true;
       this.desktopSend = frame.desktopSend === true;
       this.ownerBound = frame.ownerBound === true;
@@ -912,9 +938,13 @@ export class AstrbotBridgeDriver implements BridgeDriver {
     if (t === 'msg') {
       const deliveryId = typeof frame.deliveryId === 'string' && /^[0-9a-f]{32}$/.test(frame.deliveryId)
         ? frame.deliveryId : undefined;
-      const acknowledge = (accepted: boolean): void => {
-        if (deliveryId) this.ws?.send(JSON.stringify({ t: 'msg-ack', deliveryId, accepted }));
+      const socket = this.ws;
+      const sendReceipt = (fields: Record<string, unknown>): void => {
+        if (deliveryId && socket && socket === this.ws && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ t: 'msg-ack', deliveryId, ...fields }));
+        }
       };
+      const acknowledge = (accepted: boolean): void => sendReceipt({ accepted });
       if (this.opts.requireModeSync && (!this.connected || frame.modeRevision !== this.modeRevision)) {
         acknowledge(false);
         return;
@@ -928,18 +958,15 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       if (msg.umoInvalid) {
         this.log.warn('消息帧的 UMO 非法，已按 conv 处理');
       }
-      let accepted = false;
-      for (const cb of [...this.messageCbs]) {
-        try {
-          const result = cb(msg);
-          if (result !== false) accepted = true;
-        } catch (err) {
-          this.log.error('消息回调抛错', {
-            error: err instanceof Error ? err.message : String(err),
-          });
+      const results = this.messageCbs.map(async cb => {
+        try { return await cb(msg) !== false; }
+        catch (err) {
+          this.log.error('消息回调抛错', { error: err instanceof Error ? err.message : String(err) });
+          return false;
         }
-      }
-      acknowledge(accepted);
+      });
+      if (this.pendingDelivery) sendReceipt({ queued: true });
+      void Promise.all(results).then(values => acknowledge(values.some(Boolean))).catch(() => {});
       return;
     }
 
@@ -999,7 +1026,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
     this.pending.clear();
     for (const call of this.pendingTools.values()) {
       clearTimeout(call.timer);
-      call.resolve({ ok: false, error: reason });
+      call.resolve({ ok: false, error: reason, uncertain });
     }
     this.pendingTools.clear();
   }

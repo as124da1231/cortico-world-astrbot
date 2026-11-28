@@ -13,6 +13,8 @@ export interface AstrbotConfigSection {
   wsUrl: string;
   /** 桥 token；本机回环可以留空。 */
   token: string;
+  /** Canonical endpoint that the saved token was entered for. */
+  tokenAddress?: string;
   /** 投递给 Coo 的消息是否带 HH:MM 时间前缀。 */
   includeTime: boolean;
   /** 断线后第一次等待时间。 */
@@ -78,6 +80,11 @@ export function bridgeAddressError(address: string): string | undefined {
   return undefined;
 }
 
+export function bridgeEndpoint(address: string): string {
+  const value = address.trim();
+  return value && !bridgeAddressError(value) ? new URL(value).href : '';
+}
+
 export function usesRemotePlaintextBridge(address: string): boolean {
   if (bridgeAddressError(address)) return false;
   const url = new URL(address);
@@ -117,13 +124,6 @@ export const ASTRBOT_CONFIG_GROUP: ConfigGroup = {
     description:
       '通过 AstrBot 桥接收 QQ 消息。群范围、仅被叫/全部消息、称呼和私聊策略都在 AstrBot 插件里配置；World 只负责连接和展示。',
     properties: {
-      'worlds.astrbot.wsUrl': {
-        type: 'string',
-        title: '桥地址',
-        'x-hot': false,
-        description:
-          '默认连接 ws://127.0.0.1:17999。跨机支持 ws:// 和 wss://，均需桥接令牌。',
-      },
       'worlds.astrbot.includeTime': {
         type: 'boolean',
         title: '带时间前缀',

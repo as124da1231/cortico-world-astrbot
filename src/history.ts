@@ -28,6 +28,7 @@ export function convOfEvent(e: EventEnvelope): Conv | undefined {
   return {
     ...(umo ? { umo } : {}),
     kind,
+    ...(typeof e.meta?.bridgeHistoryScope === 'string' ? { historyScope: e.meta.bridgeHistoryScope } : {}),
     id: String(raw.id ?? ''),
     ...(typeof e.meta?.channel === 'string' && e.meta.channel !== 'qq' ? { channel: e.meta.channel } : {}),
     name: raw.name === undefined ? undefined : String(raw.name),
@@ -35,6 +36,8 @@ export function convOfEvent(e: EventEnvelope): Conv | undefined {
 }
 
 function inConv(e: EventEnvelope, conv: Conv): boolean {
+  if (e.contextDelivery === 'archive-only') return false;
+  if (conv.historyScope !== undefined && e.meta?.bridgeHistoryScope !== conv.historyScope) return false;
   const c = convOfEvent(e);
   if (!c) return false;
   if (conv.umo) return c.umo === conv.umo;
