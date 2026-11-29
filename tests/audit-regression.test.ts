@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { expect, it } from 'vitest';
+import { WakeBus } from 'cortico/core/bus.ts';
 import type { ToolCallContext } from 'cortico/core/types.ts';
 import { ASTRBOT_DEFAULTS } from '../src/config.ts';
 import { ASTRBOT } from '../src/definition.ts';
+import type { Conv } from '../src/driver.ts';
 import { AstrbotWorld, type AstrbotWorldOptions } from '../src/world.ts';
 import { isScreenshotReceipt } from '../src/screenshot-receipt.ts';
 import { FakeDriver, FakeHost } from './helpers/fake-bridge.ts';
@@ -200,13 +202,15 @@ it('only confirms a message after the Core accepts it and advances past an archi
     await expect.poll(() => world.webUi().invoke!('connection', 'state', []))
       .toMatchObject({ connected: true, modeSynced: true });
     const socket = [...server.clients][0]!;
-    const send = (id: string) => socket.send(JSON.stringify({ t: 'msg', modeRevision: 'fixture', deliveryId: id.repeat(32), id, text: 'fixture', mentioned: true, conv, umo: conv.umo }));
+    const send = (id: string) => socket.send(JSON.stringify({ t: 'msg', modeRevision: 'fixture', deliveryId: id.repeat(32),
+      id, text: 'fixture', mentioned: true, conv, umo: conv.umo, deliveryTrigger: 'preempt' }));
     send('1');
     await expect.poll(() => statuses.map(status => status.accepted)).toEqual([undefined, false]);
     hidden = false;
     send('2');
     await expect.poll(() => statuses.map(status => status.accepted)).toEqual([undefined, false, undefined, true]);
     expect(host.pushOpts[0]?.deliver).toBe(false);
+    expect(host.pushOpts[1]).toEqual({ trigger: 'debounce' });
     imageModel = true;
     socket.send(JSON.stringify({ t: 'tick' }));
     await expect.poll(() => media).toEqual([true]);
@@ -214,5 +218,69 @@ it('only confirms a message after the Core accepts it and advances past an archi
     await world.stop();
     for (const socket of server.clients) socket.terminate();
     await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it.each(['debounce', 'preempt'] as const)('feeds the same sender’s fragments into native %s and stages other reply identities', async trigger => {
+  const host = new FakeHost();
+  const bus = new WakeBus({ quietGapMs: 15, minBatchAgeMs: 0, maxBatchAgeMs: 50, maxBatchSize: 100 });
+  const preemptions: string[] = [];
+  bus.setPreemptHandler(kind => preemptions.push(kind));
+  const storeEvent = host.pushEvent.bind(host);
+  host.pushEvent = async (event, options) => {
+    const saved = await storeEvent(event, options);
+    if (options?.deliver !== false) bus.push({ event: saved }, options);
+    return saved;
+  };
+  const { world, driver } = await setup(undefined, host);
+  driver.pendingDelivery = true;
+  const other = { ...conv, umo: 'bridge2:GroupMessage:fixture' };
+  driver.platformRoutes = [
+    ...driver.platformRoutes!,
+    { id: 'bridge2', channel: 'slack', enabled: true, ownerBound: true, mode: 'full' },
+  ];
+  const otherTrigger = trigger === 'debounce' ? 'preempt' : 'debounce';
+  const event = (id: string, conversation: Conv = conv, sender = 'same-user', deliveryTrigger = trigger) => ({
+    id, conv: { ...conversation }, text: id, sender: { id: sender }, deliveryTrigger,
+  });
+  const messages = () => host.events.filter(x => x.type === 'astrbot.message');
+  const ids = () => messages().map(x => x.meta?.message_id);
+  const triggers = () => host.events.flatMap((x, i) => x.type === 'astrbot.message' ? [host.pushOpts[i]?.trigger] : []);
+  const deliver = async () => {
+    const events = (await bus.nextBatch()).flatMap(item => item.event ? [item.event] : []);
+    world.onEventsSettled(events, 'delivered');
+    return events.map(x => x.meta?.message_id);
+  };
+  try {
+    driver.emitMessage(event('part-one'));
+    driver.emitMessage(event('part-two'));
+    await expect.poll(ids).toEqual(['part-one', 'part-two']);
+    expect(triggers()).toEqual([trigger, trigger]);
+
+    expect(await deliver()).toEqual(['part-one', 'part-two']);
+    driver.emitMessage(event('late-fragment'));
+    driver.emitMessage(event('different-sender', conv, 'other-user'));
+    driver.emitMessage(event('second-instance', other, 'same-user', otherTrigger));
+    await expect.poll(ids).toEqual(['part-one', 'part-two', 'late-fragment']);
+    expect(triggers()).toEqual([trigger, trigger, trigger]);
+    expect(await deliver()).toEqual(['late-fragment']);
+    expect(preemptions).toEqual(trigger === 'preempt' ? ['preempt', 'preempt', 'preempt'] : []);
+
+    await world.tools().find(t => t.name === 'astrbot_send_message')!.handler({ text: 'first reply' }, context);
+    expect(driver.sent.at(-1)?.conv.umo).toBe(conv.umo);
+    world.onTurnEnded();
+    await expect.poll(ids).toHaveLength(4);
+    expect(ids().at(-1)).toBe('different-sender');
+    expect(await deliver()).toEqual(['different-sender']);
+    world.onTurnEnded();
+
+    await expect.poll(ids).toHaveLength(5);
+    expect(ids().at(-1)).toBe('second-instance');
+    expect(triggers().at(-1)).toBe(otherTrigger);
+    expect(await deliver()).toEqual(['second-instance']);
+    await world.tools().find(t => t.name === 'astrbot_send_message')!.handler({ text: 'second reply' }, context);
+    expect(driver.sent.at(-1)?.conv.umo).toBe(other.umo);
+  } finally {
+    await world.stop();
   }
 });

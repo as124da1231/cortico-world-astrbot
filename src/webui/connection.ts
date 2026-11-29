@@ -30,7 +30,7 @@ function modeCard(
   const { ui } = ctx;
   const card = ui.h('div', 'astrbot-mode');
   if (st.instancePolicies) {
-    card.append(ui.section('实例模式', '在 AstrBot 的「Coo 桥控制台 → 实例接入」切换。Coo 会同步每个实例的模式。'));
+    card.append(ui.section('实例设置', '在 AstrBot 的「Coo 桥控制台 → 实例接入」管理权限和消息投递。Coo 会同步每个实例的设置。'));
     return card;
   }
   const active = st.mode === 'safe' ? '安全模式' : '完整模式';
@@ -44,7 +44,7 @@ function modeCard(
   const button = ui.button(`切换为${nextName}`, { size: 'sm' });
   button.disabled = st.switching || !st.modeSynced || st.modeApprovalPending;
   if (st.modeApprovalPending) feedback.textContent = '等待审批。请在 AstrBot 的「Coo 桥控制台 → 连接与令牌」确认开放范围。';
-  else if (st.mode === 'safe' && !st.ownerBound) feedback.textContent = '在 AstrBot 的「Coo 桥控制台 → QQ」绑定主人私聊。';
+  else if (st.mode === 'safe' && !st.ownerBound) feedback.textContent = '在 AstrBot 的「Coo 桥控制台 → 实例接入」绑定主人私聊。';
   button.addEventListener('click', async () => {
     if (isDirty()) {
       feedback.textContent = '请先保存当前页的连接设置。';

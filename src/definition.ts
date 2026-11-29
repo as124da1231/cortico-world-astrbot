@@ -56,8 +56,8 @@ export const ASTRBOT: WorldDefinition<AstrbotConfigSection> = {
         en: 'Reads or searches the AstrBot messages this bot has seen: the latest in a conversation, or those containing a keyword.',
       },
       astrbot_read_message_component: {
-        zh: '查看已收到的 AstrBot 消息中的引用、合并转发与其他组件详情。',
-        en: 'Reads quoted messages, merged forwards and other details of components in observed AstrBot messages.',
+        zh: '按消息号和组件路径读取引用、合并转发及可取得的附件原件。',
+        en: 'Reads quotes, merged forwards and available original attachments by message ID and component path.',
       },
       astrbot_call_tool: {
         zh: '调用 AstrBot 已授权的工具。平台轮次使用发言者身份，Coo 对话需要单独授权的主人身份。',

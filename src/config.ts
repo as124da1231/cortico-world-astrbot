@@ -3,8 +3,7 @@ import type { ConfigGroup, ConfigProperty } from 'cortico/core/types.ts';
 /**
  * `worlds.astrbot` 配置。
  *
- * World 只负责连接和展示；群范围、仅被叫/全部消息、称呼、私聊策略
- * 全部由 AstrBot 插件决定，避免两端各有一套开关。
+ * 连接与展示在 World 设置。唤醒由 AstrBot 决定，会话授权与投递方式在桥控制台按实例设置。
  */
 export interface AstrbotConfigSection {
   /** 本地开关，默认关闭，由插件或 bot 打开。 */
@@ -21,7 +20,7 @@ export interface AstrbotConfigSection {
   reconnectBaseMs: number;
   /** 重连等待上限。 */
   reconnectMaxMs: number;
-  /** 回复 QQ 消息时附带渠道提示（@/图片/私聊）。 */
+  /** 给已接入的聊天附带原会话回复提示。 */
   channelHint: boolean;
   /** 允许用 at=["all"] @全体；默认关闭，避免误触发整群。 */
   allowAtAll: boolean;
@@ -29,35 +28,7 @@ export interface AstrbotConfigSection {
   /**
    * @deprecated 由 AstrBot 插件控制；仅保留旧配置读取，World 不再使用。
    */
-  mode?: AstrbotMode;
-  /**
-   * @deprecated 由 AstrBot 插件控制；仅保留旧配置读取，World 不再使用。
-   */
-  nameAliases?: string;
-  /**
-   * @deprecated 由 AstrBot 插件控制；仅保留旧配置读取，World 不再使用。
-   */
   maxSendsPerMinute?: number;
-}
-
-/** @deprecated 由 AstrBot 插件控制；保留给旧配置和测试。 */
-export type AstrbotMode = 'all' | 'mention';
-
-/** @deprecated 由 AstrBot 插件控制；保留给旧配置和测试。 */
-export const ASTRBOT_MODES: readonly AstrbotMode[] = ['all', 'mention'];
-
-/** @deprecated 由 AstrBot 插件控制；保留给旧配置和测试。 */
-export function normalizeMode(raw: unknown): AstrbotMode {
-  return raw === 'all' ? 'all' : 'mention';
-}
-
-/** @deprecated 由 AstrBot 插件控制；保留给旧配置和测试。 */
-export function parseAliases(raw: unknown): string[] {
-  if (typeof raw !== 'string') return [];
-  return raw
-    .split(/[,，]/)
-    .map((s) => s.trim())
-    .filter((s) => s !== '');
 }
 
 export const LOCAL_BRIDGE_URL = 'ws://127.0.0.1:17999';
@@ -108,9 +79,6 @@ export const ASTRBOT_DEFAULTS: AstrbotConfigSection = {
   reconnectMaxMs: 30_000,
   channelHint: true,
   allowAtAll: false,
-  // 旧配置兼容；World 不再读取，实际策略由 AstrBot 插件决定。
-  mode: 'mention',
-  nameAliases: '',
   maxSendsPerMinute: 20,
 };
 
@@ -122,7 +90,7 @@ export const ASTRBOT_CONFIG_GROUP: ConfigGroup = {
     type: 'object',
     title: 'AstrBot 桥',
     description:
-      '通过 AstrBot 桥接收 QQ 消息。群范围、仅被叫/全部消息、称呼和私聊策略都在 AstrBot 插件里配置；World 只负责连接和展示。',
+      '通过 AstrBot 桥接收已获准的聊天。唤醒由 AstrBot 管理，会话范围和消息投递方式在 Coo 桥控制台按实例设置。',
     properties: {
       'worlds.astrbot.includeTime': {
         type: 'boolean',
@@ -154,8 +122,7 @@ export const ASTRBOT_CONFIG_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '回复渠道提示',
         'x-hot': true,
-        description:
-          '回复 QQ 消息时附带渠道提示（@、图片、私聊），只说明 QQ 发送方式，不改变其他 World 的回复工具。',
+        description: '在接入的聊天消息后附上原会话的回复方式。',
       },
       'worlds.astrbot.allowAtAll': {
         type: 'boolean',

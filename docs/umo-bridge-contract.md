@@ -84,19 +84,18 @@ parseUmo("default:GroupMessage:123456789")
 |---|---|---|
 | 桥地址、token | World | 客户端连接信息 |
 | 启停 | Coo World 页 | `worlds.astrbot.enabled` 是挂载开关，面板里没有这个开关 |
-| 重连、时间前缀、回复提示、主人 QQ | World | 客户端行为 |
+| 重连、时间前缀、回复提示 | World | 客户端行为 |
 | 群范围（全部群 / 指定群） | 插件 | 谁可以进来 |
-| B 模式（全部消息 / 仅被叫） | 插件 | 什么消息进来 |
-| 称呼/别名 | 插件 | 判断是否被叫到 |
+| 普通消息唤醒 | AstrBot 原生聊天流程 | 哪些事件进入模型请求 |
+| 私聊与群聊的投递方式 | 插件设置，World 执行 | 按实例分别选择合批或抢占 |
 | 私聊模式/白名单/管理员豁免/拒绝策略 | 插件 | 谁可以私聊 |
 | 发送频率硬上限 | 插件 | 防止刷屏 |
 | 图片/语音/工具 | 插件 | AstrBot 能力 |
 
 结论：
 
-- **World 不再把 `mode`、`nameAliases`、`maxSendsPerMinute` 暴露给用户。** 三个键仅为旧配置读取保留，运行时不参与。
-- **插件删除/迁移 `observe_all`、`observe_groups`，改为显式的新键。**
-- 每帧消息由插件带上 `mentioned` 标记；World 不再自己判断称呼。
+- 历史群授权从旧 `observe_groups` 迁移到现有实例策略。
+- `mentioned` 是原生点名的展示信息。聊天的投递档位来自实例策略。
 
 ---
 
@@ -120,16 +119,17 @@ AstrBot 可能同时接多个平台/账号（例如 `default`、`default1`、Web
   "listen_port": 17999,
   "token": "…",
 
-  "group_scope": "all",
-  "group_allow": [],
-  "group_mode": "mention",
-  "name_aliases": ["Coo", "库"],
-
-  "private_mode": "all",
-  "private_allow": [],
-  "private_admin_bypass": true,
-  "private_deny": "ignore",
-
+  "instance_routes": {
+    "default": {
+      "enabled": true,
+      "mode": "full",
+      "group_scope": "all",
+      "group_allow": [],
+      "group_trigger": "debounce",
+      "private_mode": "owner",
+      "private_trigger": "preempt"
+    }
+  },
   "max_sends_per_minute": 30
 }
 ```
@@ -142,9 +142,7 @@ AstrBot 可能同时接多个平台/账号（例如 `default`、`default1`、Web
 - `group_scope = "allowlist"`：只处理 `group_allow` 里的群。
   - `group_allow` 为空 → **配置非法**，不能保存；避免“空列表=全部群”的歧义。
   - 列表项接受 UMO 或旧群号；匹配时 UMO 优先，旧群号回退。
-- `group_mode = "mention"`：只有 @ 或命中 `name_aliases` 才投递。
-- `group_mode = "all"`：群里每条消息都投递；Coo 自己决定回不回。
-- `group_mode` 取代旧的 `observe_all`。
+- 当 AstrBot 的聊天流程收到获准接管的群消息，插件按该实例的 `group_trigger` 提交。`debounce` 为默认，`preempt` 需管理员确认。
 
 ### 4.3 私聊语义
 
@@ -155,6 +153,7 @@ AstrBot 可能同时接多个平台/账号（例如 `default`、`default1`、Web
   - `private_deny` 处理名单外的人。
 - `private_mode = "all"`：所有私聊都进来；`private_allow`、`private_admin_bypass`、`private_deny` 都不生效。
 - 管理员名单只来自 AstrBot 全局 `admins_id`，插件不另存一份。
+- 获准的私聊消息按该实例的 `private_trigger` 提交。`debounce` 为默认，`preempt` 需管理员确认。
 
 ### 4.4 旧配置迁移
 
@@ -162,14 +161,12 @@ AstrBot 可能同时接多个平台/账号（例如 `default`、`default1`、Web
 |---|---|---|
 | `observe_groups: []` | `group_scope: "all"` | 空列表原本就是全部群 |
 | `observe_groups: [...]` | `group_scope: "allowlist"`, `group_allow: [...]` | 保留原列表 |
-| `observe_all: true` | `group_mode: "all"` | |
-| `observe_all: false` | `group_mode: "mention"` | |
 | `private_*` | 不变 | 旧配置没有 `private_mode` 时按 `all` |
 
 迁移原则：
 
 - 读取时优先新键；新键不存在时从旧键推导。
-- 保存时写新键，同时镜像旧键一个版本，方便回滚。
+- 唤醒规则统一在 AstrBot 设置。
 - UI 只展示新语义，不再出现“空列表=全部群”。
 
 ---
@@ -198,15 +195,7 @@ AstrBot 可能同时接多个平台/账号（例如 `default`、`default1`、Web
 
 ### 5.2 废弃
 
-- `mode`：由插件 `group_mode` 接管。
-- `nameAliases`：由插件 `name_aliases` 接管。
-- `maxSendsPerMinute`：由插件 `max_sends_per_minute` 接管。
-
-处理方式：
-
-- 配置 UI 不展示这些键。
-- World 启动时如果检测到这些旧值，不参与运行。
-- 不主动删除用户配置，避免回滚时丢失。
+唤醒归原生 AstrBot，发送频率归插件的 `max_sends_per_minute`。旧 World 设置保留在磁盘上供回滚。
 
 ---
 
@@ -246,6 +235,7 @@ World 声明 `capabilities.message_delivery_ack` 后，对带 `deliveryId` 的 `
   "sender": { "id": "42", "name": "…" },
   "text": "…",
   "mentioned": true,
+  "deliveryTrigger": "debounce",
   "notice": false,
   "role": "admin",
   "owner": true,
@@ -268,7 +258,7 @@ World 声明 `capabilities.message_delivery_ack` 后，对带 `deliveryId` 的 `
 
 - `umo` 必需；`conv` 是投影。
 - 两者不一致时，以 UMO 为准，记录警告。
-- `mentioned` 由插件计算，World 只展示。
+- `mentioned` 供展示。`deliveryTrigger` 是该实例和会话类别的投递方式，取 `debounce` 或 `preempt`。旧帧和未知值用 `debounce`。实例状态也可带 `privateTrigger` 和 `groupTrigger` 供面板展示。
 - 通知同样带 `umo`，但通知**不建立 QQ 轮次**，也不能当发送目标或工具身份。
 - 非法 UMO 回退 `conv` 记账并记警告，不丢通知；这种会话不能用于发送。
 
@@ -351,6 +341,10 @@ World 声明 `capabilities.message_delivery_ack` 后，对带 `deliveryId` 的 `
 - 插件再次校验 `turn` 未过期（600 秒）、`tools_allow` 与 AstrBot 工具权限。发送 `actor: { "kind": "desktop" }` 时，由 AstrBot 核对服务端主人绑定、管理员和桥接令牌。`ready.ownerTools` 刷新当前连接的授权状态，缺失按未授权处理。`owner_auth_required` 表示本次调用未获得主人授权。
 - 工具异常返回 `tool_failed`，异常原文只进插件日志。
 
+World 在 `hello.capabilities` 声明 `component_files: true` 后，读取组件的成功回执可以带 `files` 数组。每项包含 `name`、`mime` 和 `base64`。普通文件和视频最多两份，文件的原始字节合计最多 6 MiB。图片和语音沿用 `images`、`audio` 字段。World 把实际收到的原件作为外部资料附件交给宿主。
+
+`cortico_read_message_component` 使用外层 `message_id`、从 1 开始的嵌套 `path` 和可选的 `offset`。选择 `include_media: true` 时尝试读取选中组件或当前页中的可用原件。选择 `false` 时只查看目录、文字和资料字段。同会话授权、轮次与桥接代次检查适用于整条路径和原件。
+
 ---
 
 ## 7. World 会话存储
@@ -420,24 +414,16 @@ type Conv = {
 
 ### 9.1 插件控制台
 
-- 概览 / 群聊 / 私聊 / 工具 / 语音五栏。
-- 群聊：
-  - 范围：全部群 / 指定群
-  - 指定群列表（空时禁止保存）
-  - 消息范围：仅被叫 / 全部消息
-- 私聊：
-  - 模式：关闭 / 仅名单 / 全部
-  - 名单、管理员豁免、拒绝策略按模式联动
-- 概览：
-  - 消息流显示 UMO，可复制
-  - 显示“生效中的范围/模式”，不显示无效项
+- 在「实例接入」按实例选择模式、会话范围和投递方式。
+- 群聊或频道投递在完整模式的群聊设置中显示。私聊投递在当前允许私聊的设置中显示。
+- 合批为默认。将某个范围切换为抢占时单独确认。其他发送者或会话的已接管消息继续按序交给 Coo。
+- 消息记录显示会话 UMO。连接与令牌、媒体和工具设置有独立入口。
 
 ### 9.2 World 设置
 
-- 只保留：桥地址、token（可清除）、重连、时间前缀、回复提示、主人 QQ。
+- 提供桥地址、token、重连、时间前缀和回复提示。平台实例面板显示 AstrBot 同步的状态。
 - 启停只在 Coo 的 World 页，面板里没有「启用这个 World」开关。
-- 不再出现群范围、B 模式、称呼、发送上限。
-- 旧字段如果存在，不参与运行，也不在面板展示。
+- 唤醒由 AstrBot 配置。会话范围、投递方式与工具权限由 AstrBot 侧桥控制台管理。
 
 ---
 
@@ -455,6 +441,6 @@ type Conv = {
 ## 11. 已确定
 
 1. **群范围默认值**：`all`，升级不突然断群聊。
-2. **配置键采用** `group_scope` / `group_allow` / `group_mode`；旧键只做迁移。
-3. **World 不再展示** `mode` / `nameAliases` / `maxSendsPerMinute`，由插件单一拥有。
+2. **实例配置**使用 `group_scope`、`group_allow`、`private_trigger` 和 `group_trigger`。
+3. **唤醒由 AstrBot 决定**，World 按实例设置执行投递。
 4. **发送目标只允许已知 UMO**：World 先做格式/一致性/已知会话校验，插件最终校验；无 UMO 一律拒绝。

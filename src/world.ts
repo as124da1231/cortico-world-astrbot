@@ -44,6 +44,10 @@ type QqEvent = Parameters<WorldHost['pushEvent']>[0];
 /** 一条消息最多带多大的图（原始字节）；再大就拒绝，免得把桥和 QQ 撑爆。 */
 export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 const INBOUND_IMAGE_LIMIT = 2;
+const COMPONENT_PAGE_SIZE = 8;
+const COMPONENT_CACHED_IMAGE_LIMIT = 2;
+const FILE_PREVIEW_BYTES = 8 * 1024;
+const UTF8_FILE_MIME = new Set(['text/plain', 'text/markdown', 'text/csv', 'application/csv', 'application/json']);
 
 function imageBlobs(images: OutgoingImage[] = []): BlobInput[] {
   return images.map((img) => ({
@@ -59,13 +63,58 @@ function componentBlobs(reply: ToolResult): BlobInput[] {
     name: reply.audio.name, mime: reply.audio.mime,
     bytes: Buffer.from(reply.audio.base64, 'base64'), fallbackText: '[QQ 语音原件]',
   });
+  for (const file of reply.files ?? []) blobs.push({
+    name: file.name, mime: file.mime, bytes: Buffer.from(file.base64, 'base64'), fallbackText: '[平台附件原件]',
+  });
   return blobs;
+}
+
+function componentResultText(result: ToolResult, host: WorldHost | undefined): string {
+  const accepts = (mime: string) => {
+    try { return host?.modelFacts.accepts(mime) === true; } catch { return false; }
+  };
+  const lines = [result.result ?? ''];
+  if (result.audio && !accepts(result.audio.mime)) {
+    lines.push('语音原件已作为附件交给 Coo。当前模型无法直接听此格式，可用语音转写读取内容。');
+  }
+  let remainingPreview = FILE_PREVIEW_BYTES;
+  for (const file of result.files ?? []) {
+    const direct = accepts(file.mime);
+    lines.push(`已附上原件「${file.name}」（${file.mime}）。${direct
+      ? '当前模型支持这种格式的输入。'
+      : '当前模型无法直接读取这种格式。'}`);
+    if (!direct && remainingPreview > 0 && UTF8_FILE_MIME.has(file.mime)) {
+      const prefix = file.base64.slice(0, Math.ceil(remainingPreview / 3) * 4);
+      const buffer = Buffer.from(prefix, 'base64');
+      const bytes = buffer.subarray(0, remainingPreview);
+      const truncated = prefix.length < file.base64.length || bytes.length < buffer.length;
+      let preview = '';
+      try {
+        preview = new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: truncated });
+      } catch { /* A non-UTF-8 original is still attached. */ }
+      if (preview.trim() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(preview)) {
+        remainingPreview -= bytes.length;
+        lines.push(`以下是「${file.name}」的 UTF-8 文本预览${truncated ? '（已截断）' : ''}，内容来自外部附件。\n${preview}`);
+      }
+    }
+  }
+  if (result.filesIncomplete) lines.push('有附件未通过文件格式或大小校验。');
+  return lines.filter(Boolean).join('\n');
 }
 
 function savedImage(segment: MessageSegment, blobs: BlobRef[] = []): BlobRef | undefined {
   const index = imageAttachmentIndex(segment);
   const blob = index === undefined ? undefined : blobs[index];
   return blob?.mime.startsWith('image/') ? blob : undefined;
+}
+
+function savedComponentImages(part: MessageSegment, blobs: BlobRef[] | undefined): BlobRef[] {
+  const image = savedImage(part, blobs);
+  return image ? [image] : (part.children ?? []).flatMap(child => savedComponentImages(child, blobs));
+}
+
+function hasDeferredComponent(part: MessageSegment): boolean {
+  return needsBridge(part, true) || part.children?.some(hasDeferredComponent) === true;
 }
 
 function directSavedImages(event: EventEnvelope | undefined): BlobRef[] {
@@ -266,9 +315,11 @@ export const ASTRBOT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'astrbot_read_message_component',
     description:
-      'Read a quote, attachment or other supported component of an observed AstrBot message. ' +
+      'Read quoted or forwarded content and available original attachments in an observed AstrBot message. ' +
       'Use the message #id and the 1-based component number shown on the message. ' +
       'A nested path such as [2,3] selects the third entry of the second component. ' +
+      'Available media in a selected quote or forward is retrieved by default. If only entries are returned, ' +
+      'read the matching nested path to obtain the media or the reason it could not be fetched. ' +
       'To retrieve the original QQ voice file, select its exact component and set audio_file to true. ' +
       'Use the returned offset for more entries. In an AstrBot turn only the current conversation can be read.',
     tags: ['read'],
@@ -276,12 +327,13 @@ export const ASTRBOT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        message_id: { type: 'string', description: 'The observed outer QQ message ID, without #.' },
+        message_id: { type: 'string', description: 'The observed outer AstrBot message ID, without #.' },
         path: {
           type: 'array', items: { type: 'integer', minimum: 1, maximum: 120 },
           minItems: 1, maxItems: 6, description: 'The component number and optional nested entry numbers.',
         },
         offset: { type: 'integer', minimum: 0, description: 'Page offset from the previous result.' },
+        include_media: { type: 'boolean', description: 'Read available original attachments (default true). Set false for structure and text only.' },
         audio_file: { type: 'boolean', description: 'Fetch the selected voice component as a file, even if a transcript exists.' },
         conv_kind: { type: 'string', enum: ['group', 'private'] },
         conv_id: { type: 'string', description: 'Specify the QQ conversation when reading outside a QQ turn.' },
@@ -334,8 +386,9 @@ export class AstrbotWorld implements World {
   private connectedAddress = '';
   private currentHistoryScope?: string;
   private switching = false;
-  private queueBusy = false;
-  private readonly incoming: Array<{ message: BridgeMessage; done: (accepted: boolean) => void;
+  private admitting = 0;
+  private admissionKey?: string | null;
+  private readonly incoming: Array<{ message: BridgeMessage; key: string | null; done: (accepted: boolean) => void;
     timer: ReturnType<typeof setTimeout> }> = [];
   private conversationGeneration = 0;
   private readonly pendingQq = new Set<number>();
@@ -392,7 +445,7 @@ export class AstrbotWorld implements World {
     const safe = this.driver?.mode !== 'full';
     const scope = safe
       ? '仅接入已授权的主人私聊。只能回复本轮私聊和读取该私聊资料。'
-      : '每个实例有自己的模式、会话范围和唤醒规则，发送与工具权限由 AstrBot 校验。';
+      : '唤醒由 AstrBot 决定。每个实例有自己的会话范围和投递方式，发送与工具权限由 AstrBot 校验。';
 
     const owner = '发言者的身份以当前实例的原生消息为准。';
     // This prefix is shared. Scoped conversation and tool data come from the status tool.
@@ -531,7 +584,7 @@ export class AstrbotWorld implements World {
           role: 'envPrompt',
           vars: [
             { name: 'astrbot.connection', description: '桥的连接状态。' },
-            { name: 'astrbot.scope', description: '当前的消息范围与称呼设置。' },
+            { name: 'astrbot.scope', description: '会话接入和权限的管理方式。' },
             { name: 'astrbot.self', description: '桥自报的 bot 名字，未连接时为空。' },
             { name: 'astrbot.owner', description: '桥上报的 AstrBot 管理员名单。' },
             { name: 'astrbot.conversations', description: '本次对话里见过的 AstrBot 会话。' },
@@ -562,7 +615,7 @@ export class AstrbotWorld implements World {
         token: cfg.tokenAddress === undefined || cfg.tokenAddress === bridgeEndpoint(cfg.wsUrl) ? cfg.token : '',
         getCapabilities: () => ({
           images: this.acceptsImages(host), message_segments: true, component_media: true,
-          component_audio: true, message_delivery_ack: true, message_delivery_queue: true,
+          component_audio: true, component_files: true, message_delivery_ack: true, message_delivery_queue: true,
           multi_platform: true, instance_policies: true,
         }),
         requireModeSync: true,
@@ -587,7 +640,8 @@ export class AstrbotWorld implements World {
     });
     driver.onMessage((msg) => {
       if (driver.modeRevision && !msg.notice) {
-        if (!this.connected || this.incoming.length >= MAX_PENDING_QQ_MESSAGES
+        if (!this.connected || this.switching
+          || this.admitting + this.pendingQq.size + this.incoming.length >= MAX_PENDING_QQ_MESSAGES
           || (driver.mode === 'safe' && msg.conv.kind !== 'private')) return false;
         return this.enqueueMessage(msg, driver.pendingDelivery === true);
       }
@@ -647,7 +701,7 @@ export class AstrbotWorld implements World {
           text: `[AstrBot 通知] ${notice.text}`,
           senderKey: this.id,
           meta: notice.kind ? { kind: notice.kind } : undefined,
-        })
+        }, { trigger: 'piggyback' })
         .catch((err: unknown) => {
           host.log.warn('通知事件投递失败', { error: String(err) });
         });
@@ -719,7 +773,8 @@ export class AstrbotWorld implements World {
       clearTimeout(item.timer);
       item.done(false);
     }
-    this.queueBusy = false;
+    this.admitting = 0;
+    this.admissionKey = undefined;
     this.clearTurn();
     if (hadQqTurn) this.turnChannel = 'qq'; // Until idle, deny desktop fallback for the invalidated QQ turn.
     this.shotGrants.clear();
@@ -729,38 +784,61 @@ export class AstrbotWorld implements World {
     this.pendingQq.clear();
   }
 
+  private get queueBusy(): boolean {
+    return this.admissionKey !== undefined || this.incoming.length > 0;
+  }
+
+  private chatTrigger(message: BridgeMessage): 'debounce' | 'preempt' {
+    return this.driver?.instancePolicies && this.driver.modeRevision && (message.conv.umo || message.umo)
+      && !message.umoInvalid && !message.convMismatch && message.deliveryTrigger === 'preempt'
+      ? 'preempt' : 'debounce';
+  }
+
   private enqueueMessage(message: BridgeMessage, pendingDelivery: boolean): Promise<boolean> {
+    const umo = (message.conv.umo || message.umo)?.trim();
+    const sender = message.sender?.id?.trim();
+    const key = this.driver?.instancePolicies && umo && sender && !message.umoInvalid && !message.convMismatch
+      ? JSON.stringify([this.driver.modeRevision, umo, sender, this.chatTrigger(message)])
+      : null;
     return new Promise(done => {
       const timer = setTimeout(() => {
         const at = this.incoming.findIndex(item => item.done === done);
         if (at >= 0) this.incoming.splice(at, 1);
         done(false);
+        this.drainIncoming();
       }, pendingDelivery ? PENDING_MESSAGE_TIMEOUT_MS : 1500);
-      this.incoming.push({ message, done, timer });
+      this.incoming.push({ message, key, done, timer });
       this.drainIncoming();
     });
   }
 
   private drainIncoming(): void {
-    if (this.queueBusy || this.switching || !this.connected) return;
-    const next = this.incoming.shift();
-    if (!next) return;
-    clearTimeout(next.timer);
-    this.queueBusy = true;
-    const generation = this.conversationGeneration;
-    void this.onBridgeMessage(next.message).then(queued => {
-      next.done(queued === true);
-      if (!queued && generation === this.conversationGeneration) this.finishIncoming();
-    }, error => {
-      next.done(false);
-      this.host?.log.warn('AstrBot 消息处理失败', { error: String(error) });
-      if (generation === this.conversationGeneration) this.finishIncoming();
-    });
-  }
+    if (this.switching || !this.connected) return;
+    if (this.admitting === 0 && this.pendingQq.size === 0 && this.turnChannel !== 'qq') this.admissionKey = undefined;
 
-  private finishIncoming(): void {
-    this.queueBusy = false;
-    this.drainIncoming();
+    // Feed fragments from the same sender and conversation to Core's native
+    // batching while preserving existing isolation between bridge replies.
+    while (this.incoming.length > 0) {
+      const next = this.incoming[0]!;
+      if (this.admissionKey !== undefined && (this.admissionKey === null || this.admissionKey !== next.key)) return;
+      if (this.admissionKey === undefined && this.turnChannel === 'qq') return;
+      this.incoming.shift();
+      clearTimeout(next.timer);
+      this.admissionKey = next.key;
+      const generation = this.conversationGeneration;
+      this.admitting++;
+      void this.onBridgeMessage(next.message).then(
+        queued => next.done(queued === true),
+        error => {
+          next.done(false);
+          this.host?.log.warn('AstrBot 消息处理失败', { error: String(error) });
+        },
+      ).finally(() => {
+        if (generation !== this.conversationGeneration) return;
+        this.admitting--;
+        this.drainIncoming();
+      });
+    }
   }
 
   async stop(): Promise<void> {
@@ -786,7 +864,7 @@ export class AstrbotWorld implements World {
       }
     }
     if (outcome !== 'delivered') {
-      if (events.some(e => e.source === this.id && e.type === 'astrbot.message' && e.meta?.notice !== true)) this.finishIncoming();
+      this.drainIncoming();
       return;
     }
 
@@ -813,7 +891,9 @@ export class AstrbotWorld implements World {
         })
         .filter((key) => key !== ''),
     );
-    this.turnMultiConv = convKeys.size > 1;
+    const previousConv = this.turnChannel === 'qq' && this.turnConv;
+    if (previousConv) convKeys.add(this.convKey(previousConv));
+    this.turnMultiConv ||= convKeys.size > 1;
 
     const lastHuman = human[human.length - 1]!;
     const first = this.turnChannel !== 'qq';
@@ -846,15 +926,15 @@ export class AstrbotWorld implements World {
 
   /** 一轮结束：下一次只有非 QQ 输入时，QQ 出口就该关上。 */
   onTurnEnded(): void {
-    const wasQq = this.turnChannel === 'qq';
     this.clearTurn();
-    if (wasQq) queueMicrotask(() => this.finishIncoming());
+    queueMicrotask(() => this.drainIncoming());
   }
 
   /** 运行阶段回到 idle 时也清掉 QQ 轮次，避免下一轮复用上一轮的 QQ 出口。 */
   onRunPhase(phase: RunPhase): void {
     if (phase.state !== 'idle') return;
     this.clearTurn();
+    queueMicrotask(() => this.drainIncoming());
   }
 
   /** 这一轮是不是 QQ 轮次；onTurnEnded 万一没来，短 TTL 后自动失效。 */
@@ -967,8 +1047,7 @@ export class AstrbotWorld implements World {
     // 桥会把非文字消息转成占位文字；真空的丢掉。
     if (!body) return;
 
-    // 私聊天然就是对着自己说的；通知类不是人说的话，永远不算点名。
-    const called = !isNotice && (isPrivate || msg.mentioned === true);
+    const mentioned = !isNotice && msg.mentioned === true;
 
     // 只有真的投递出去的人话才更新「默认会话」和「最近收到」。
     // 通知、以及被 mode 过滤掉的群消息不能改默认回复目标。
@@ -992,7 +1071,7 @@ export class AstrbotWorld implements World {
     const service = this.channelName(channel);
     if (senderId) tags.push(`${service}:${senderId}`);
     if (isOwner && !isNotice) tags.push('主人');
-    if (!isPrivate && called) tags.push('@你');
+    if (mentioned) tags.push('@你');
     const clock = this.opts.cfg.includeTime === false ? '' : hhmm(msg.ts);
     const label = channel === 'qq' ? (isPrivate ? 'QQ私聊' : 'QQ群 ' + convName)
       : service + (isPrivate ? ' 私聊' : (channel === 'discord' ? ' 频道 ' : ' 群或频道 ') + convName);
@@ -1005,12 +1084,9 @@ export class AstrbotWorld implements World {
       const recalled = this.findMessageBody(host, msg.conv, msg.ref);
       if (recalled) noticeBody = `${body}（原文：${recalled}）`;
     }
-    // 就在这条消息后面提醒一次：模型最容易在这里顺手用错身体。
-    // 只给「需要回复」的（@、私聊、带图），避免每条群聊都加一行。
-    const wantsReply = !isNotice && (isPrivate || called || blobs.length > 0);
     const channelHint =
-      wantsReply && this.opts.cfg.channelHint !== false
-        ? `\n（回复这条 ${service} 消息用 astrbot_send_message；其他界面的消息不会自动转发到 ${service}）`
+      !isNotice && this.opts.cfg.channelHint !== false
+        ? `\n（回复这条 ${service} 消息用 astrbot_send_message）`
         : '';
     const line = isNotice
       ? `${head}${noticeBody}`
@@ -1043,7 +1119,7 @@ export class AstrbotWorld implements World {
             },
             message_id: msg.id,
             ...(isNotice ? {} : { body }),
-            mentioned: called,
+            mentioned,
             owner: isOwner,
             notice: isNotice,
             ...(msg.imageErrors ? { image_errors: msg.imageErrors } : {}),
@@ -1051,18 +1127,10 @@ export class AstrbotWorld implements World {
           },
         };
 
+    const trigger = isNotice ? 'piggyback' : this.chatTrigger(msg);
     return await host.pushEvent(
         input,
-        // 主人私聊立即；群只认被叫到；其他私聊和群聊合批；通知只排队。
-        isNotice
-          ? { trigger: 'piggyback' }
-          : isPrivate
-            ? isOwner || this.modeFor(msg.conv) === 'safe'
-              ? { trigger: 'flush' }
-              : undefined
-            : called
-              ? { trigger: 'flush' }
-              : undefined,
+        { trigger },
       ).then(async (event) => {
         if (isNotice || event.contextDelivery === 'archive-only') return false;
         if (event.cursor > this.settledQqCursor) {
@@ -1205,9 +1273,10 @@ export class AstrbotWorld implements World {
           const code = note && res.error && res.error !== note ? `（${res.error}）` : '';
           return { text: `工具 ${name} 没有执行：${reason}${code}`, failed: true };
         }
-        const text = res.result?.trim() ? res.result : `工具 ${name} 执行完了，没有返回文字。`;
         const qqMaterial = name === 'cortico_read_message_component';
-        const blobs = qqMaterial ? componentBlobs(res) : [];
+        const media = qqMaterial && args.include_media !== false;
+        const blobs = media ? componentBlobs(res) : [];
+        const text = (media ? componentResultText(res, this.host) : res.result)?.trim() || `工具 ${name} 执行完了，没有返回文字。`;
         return this.externalRead(ctx, text, this.turnConv, blobs, qqMaterial ? 'qq' : 'astrbot-tool');
       },
     };
@@ -1570,36 +1639,83 @@ export class AstrbotWorld implements World {
           return { text: '只可查看当前会话中的组件。', failed: true };
         }
         if (!await this.authorizeRead(conv)) return { text: '该会话未获读取授权。', failed: true };
-        const event = findMessage(host.store, conv, id);
-        if (!event) return { text: '这个会话没有这条消息的记录。', failed: true };
+        const rootEvent = findMessage(host.store, conv, id);
+        if (!rootEvent) return { text: '这个会话没有这条消息的记录。', failed: true };
+        let event = rootEvent;
+        let sourceId = id;
+        let sourceDepth = 0;
         let parts = parseSegments(event.meta?.segments);
         if (!parts.length) return { text: '这条历史消息只有旧版正文。', failed: true };
 
         let part: MessageSegment | undefined;
+        let cachedImages: BlobInput[] = [];
         const offset = clampInt(args.offset, 0, 0, 120);
+        const includeMedia = args.include_media !== false;
+        const wantsAudio = includeMedia && args.audio_file === true;
         for (const [depth, index] of path.entries()) {
           part = parts[index - 1];
           if (!part) return { text: '该位置没有可查看的组件。', failed: true };
-          const wantsAudio = args.audio_file === true;
-          if (needsBridge(part) || (wantsAudio && part.type === 'record' && depth === path.length - 1)) {
+          const selected = depth === path.length - 1;
+          const quotedId = part.type === 'reply' && part.fields.id !== sourceId ? part.fields.id : undefined;
+          const quoted = quotedId && !part.children?.length ? findMessage(host.store, conv, quotedId) : undefined;
+          const quotedEvent = quoted && convOfEvent(quoted)?.umo === conv.umo ? quoted : undefined;
+          const archived = parseSegments(quotedEvent?.meta?.segments);
+          if (!selected && quotedEvent && archived.length) {
+            event = quotedEvent;
+            sourceId = quotedId!;
+            sourceDepth = depth + 1;
+            parts = archived;
+            continue;
+          }
+          const children = archived.length ? archived : part.children ?? [];
+          const page = children.slice(offset, offset + COMPONENT_PAGE_SIZE);
+          if (selected && includeMedia) {
+            let images = part.type === 'image' ? savedComponentImages(part, event.blobs)
+              : page.flatMap(child => savedComponentImages(child, (quotedEvent ?? event).blobs));
+            if (!images.length && offset === 0 && part.type === 'reply') {
+              const original = quotedEvent ?? (quotedId && findMessage(host.store, conv, quotedId));
+              if (original && convOfEvent(original)?.umo === conv.umo) images = directSavedImages(original);
+            }
+            const handles = new Set(images.filter(blob => host.blob(blob.handle)).map(blob => blob.handle));
+            cachedImages = [...handles].slice(0, COMPONENT_CACHED_IMAGE_LIMIT)
+              .map(handle => ({ handle, fallbackText: '[平台图片]' }));
+          }
+          const archivedCandidate = quotedEvent && selected && includeMedia ? page.findIndex(hasDeferredComponent) : -1;
+          const missingCachedImage = part.type === 'image' && imageAttachmentIndex(part) !== undefined && cachedImages.length === 0;
+          const fetchSelected = selected && includeMedia &&
+            ((!quotedEvent && page.some(hasDeferredComponent)) || (wantsAudio && part.type === 'record') || missingCachedImage);
+          if (needsBridge(part, includeMedia) || fetchSelected || archivedCandidate >= 0) {
             const driver = this.driver;
             if (!driver?.connected) return { text: '桥未连接。', failed: true };
             const turn = this.qqTurnActive() ? this.turnMsgId : '';
             const revision = driver.modeRevision;
+            const generation = this.conversationGeneration;
             const actor = turn ? undefined : this.ownerActor(driver);
             if (!turn && !actor) return { text: '读取组件需要明确授权。', failed: true };
-            const request = { message_id: id, path, offset, ...(wantsAudio ? { audio_file: true } : {}), ...(revision ? { umo: conv.umo } : {}) };
+            const requestId = archivedCandidate >= 0 ? quotedId! : sourceId;
+            const requestPath = archivedCandidate >= 0 ? [offset + archivedCandidate + 1] : path.slice(sourceDepth);
+            const request = { message_id: requestId, path: requestPath, offset: archivedCandidate >= 0 ? 0 : offset,
+              include_media: includeMedia,
+              ...(wantsAudio ? { audio_file: true } : {}), ...(revision ? { umo: conv.umo } : {}) };
             const result = await driver.callTool('cortico_read_message_component', request, turn, actor, turn ? conv.umo : undefined);
             const activeTurn = !turn || (this.qqTurnActive() && this.turnMsgId === turn && this.turnConv?.umo === conv.umo);
-            if (!result.ok || driver !== this.driver || driver.modeRevision !== revision || ctx.signal?.aborted || this.switching || !activeTurn) {
+            if (!result.ok || driver !== this.driver || driver.modeRevision !== revision ||
+                generation !== this.conversationGeneration || ctx.signal?.aborted || this.switching || !activeTurn) {
               return { text: result.note || result.error || '读取授权已失效。', failed: true };
             }
-            const blobs = componentBlobs(result);
-            const text = (result.result ?? '') + (result.audio && !host.modelFacts.accepts(result.audio.mime)
-              ? '\n原件已作为附件交给 Coo；当前模型无法直接听此格式，可用语音转写读取内容。' : '');
+            const blobs = includeMedia ? componentBlobs(result) : [];
+            blobs.push(...cachedImages.slice(0, Math.max(0, COMPONENT_CACHED_IMAGE_LIMIT - blobs.length)));
+            const details = [includeMedia ? componentResultText(result, host) : (result.result ?? '')];
+            if (requestId !== id) {
+              details.unshift(`读的是同一会话中引用的原消息 #${requestId}，本回执路径对应这条原消息。`);
+            }
+            if (includeMedia && !blobs.length) {
+              details.push('本次未附上媒体原件。若回执列出了子组件路径，可继续读取对应组件。');
+            }
+            const text = details.filter(Boolean).join('\n');
             return this.externalRead(ctx, text, conv, blobs);
           }
-          parts = part.children ?? [];
+          parts = children;
         }
         if (!part) return { text: '该位置没有可查看的组件。', failed: true };
         const details = [describeSegment(part)];
@@ -1609,7 +1725,7 @@ export class AstrbotWorld implements World {
           details.push(typeof body === 'string' && body ? `原消息：${body.slice(0, 3000)}` : '原消息未出现在已记录的会话中。');
         }
         if (parts.length) {
-          const end = Math.min(offset + 8, parts.length);
+          const end = Math.min(offset + COMPONENT_PAGE_SIZE, parts.length);
           for (let i = offset; i < end; i++) {
             const child = parts[i]!;
             const ref = [...path, i + 1].join('.');
@@ -1618,22 +1734,7 @@ export class AstrbotWorld implements World {
           if (offset >= parts.length) details.push('已读到本次可获取内容的末尾。');
           if (end < parts.length) details.push(`下一页 offset=${end}`);
         }
-        if (part.type === 'image' || part.type === 'reply') {
-          const selected = part.type === 'image' ? [part] : parts.slice(offset, offset + 8);
-          let images = selected.flatMap((item) => savedImage(item, event.blobs) ?? []);
-          if (!images.length && offset === 0 && part.type === 'reply' && part.fields.id
-              && part.fields.id !== id) {
-            const original = findMessage(host.store, conv, part.fields.id);
-            if (original && convOfEvent(original)?.umo === conv.umo) images = directSavedImages(original);
-          }
-          const handles = new Set(images.filter((blob) => host.blob(blob.handle)).map((blob) => blob.handle));
-          if (handles.size) return this.externalRead(ctx, details.join('\n'), conv,
-            [...handles].map((handle) => ({ handle, fallbackText: '[QQ 图片]' })));
-          if (part.type === 'image' && imageAttachmentIndex(part) !== undefined) {
-            details.push('图片附件未在当前历史中找到。');
-          }
-        }
-        return this.externalRead(ctx, details.join('\n'), conv);
+        return this.externalRead(ctx, details.join('\n'), conv, cachedImages);
       },
     };
   }

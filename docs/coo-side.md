@@ -11,9 +11,12 @@
 | `astrbot_send_message` | 往 QQ 发文字、图片、语音；QQ 轮次可隐式回触发会话，非 QQ 轮次需主人 QQ + 显式目标 + 已知会话；群里可用 `at` |
 | `astrbot_status` | 查看连接、最近会话、工具清单 |
 | `astrbot_read_history` | 读某个会话的历史；默认当前轮，允许回退最近会话 |
+| `astrbot_read_message_component` | 按消息号和组件路径读引用、转发、媒体和文件原件。默认为 `include_media: true`，每页八项。 |
 | `astrbot_call_tool` | 调 AstrBot 的工具；QQ 轮次传 `turn`，Coo 对话轮次传 owner actor |
 
 工具名与声明在 `ASTRBOT_TOOL_DECLS` / `CALL_TOOL_DECL`，`describe.json` 从同一份声明生成。
+
+读取附件时，Coo 会将桥实际取到的字节作为外部资料附件投递，并通过宿主查询当前模型的 MIME 支持。普通文件和视频回执最多接收两份文件，文件原始字节合计最多 6 MiB。模型无法直接接受的 UTF-8 文本、Markdown、CSV 和 JSON 可附带文本预览，单次合计最多预览 8 KiB。平台仅提供资料字段或原件过期时，返回可取得的文本。可以用回执中的路径单独读取某个嵌套附件。
 
 ---
 
@@ -23,7 +26,7 @@
 
 ```text
 astrbot.connection        连接状态
-astrbot.scope             群范围、消息范围、称呼归插件管
+astrbot.scope             会话范围和投递方式由 AstrBot 侧设置
 astrbot.self              桥自报的 bot 名字（不是 QQ 号），未连接时为空
 astrbot.owner             QQ 上的主人（AstrBot 管理员名单）
 astrbot.conversations     最近见过的会话
@@ -54,10 +57,12 @@ turnChannelAt   置位时间，2 分钟兜底 TTL
 只有 QQ 通知（撤回/入群/戳一戳）    → 不建立新轮次
 只有 QQ 人话                         → 开 QQ 出口
 QQ 人话 + 工具清单通知               → 仍可回复
-多个人话 QQ 会话                     → turnMultiConv = true，隐式发送拒绝
+多个人话 QQ 会话                     → turnMultiConv = true，拒绝使用含混的回复和工具身份
 ```
 
 只有 `astrbot.message` 里的「人话」能建立轮次；`astrbot.notice`（工具清单、桥状态）与 QQ 通知都不参与。其他 World 的输入不会进入这个回调，本包也不去读共享事件库推断它们。
+
+AstrBot 唤醒并授权的聊天按帧里的 `deliveryTrigger` 投递。旧帧和未知值使用 `debounce`。通知走 `piggyback`，连接和工具清单变化只归档。Coo 按到达顺序接收桥接聊天。同一原生会话和发件人的连续消息可以合批或抢占，其他会话或发件人的消息等当前桥接轮次结束再进入宿主队列。
 
 `onTurnEnded` / `onRunPhase('idle')` 清空全部状态。TTL 只是 `onTurnEnded` 没来时的兜底；工具调用和发送开始时会 `touchTurn()` 续期，所以 90 秒的长工具链不会被 2 分钟 TTL 误伤。过期后不借上一轮身份，也不回退主人身份。非 QQ 轮次的主动发送不受这个 TTL 影响，但要求主人 QQ + 显式目标 + 已知会话。
 
@@ -163,7 +168,7 @@ astrbot.connected
 astrbot.disconnected
 ```
 
-启动最多等 12 秒；超时先让 Coo 继续启动，驱动在后台继续重连。
+驱动在后台连接和重连。Coo 主会话可以先就绪。
 
 ---
 
@@ -174,11 +179,9 @@ astrbot.disconnected
 | `enabled` | `false` | 挂载开关；启停由 Coo 的 World 页控制 |
 | `wsUrl` | `ws://127.0.0.1:17999` | 跨机支持 WS 和 WSS，均需令牌 |
 | `token` | 空 | 与插件一致；两边都空表示不校验 |
-| `mode` | `mention` | deprecated，策略已归插件 |
-| `nameAliases` | 空 | deprecated |
 | `maxSendsPerMinute` | `20` | deprecated，限流在插件 |
 | `includeTime` | `true` | 消息行首是否带时间 |
-| `channelHint` | `true` | 是否在需要回复的消息后加渠道提示 |
+| `channelHint` | `true` | 是否在接入的聊天后附加原会话回复提示 |
 | `reconnectBaseMs` | `1000` | 断线后第一次重连等待 |
 | `reconnectMaxMs` | `30000` | 重连等待上限 |
 

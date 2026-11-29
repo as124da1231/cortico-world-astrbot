@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EventEnvelope, ToolCallContext } from 'cortico/core/types.ts';
-import { ASTRBOT_DEFAULTS, normalizeMode, parseAliases, type AstrbotConfigSection } from '../src/config.ts';
+import { ASTRBOT_DEFAULTS, type AstrbotConfigSection } from '../src/config.ts';
 import { ASTRBOT } from '../src/definition.ts';
 import { AstrbotWorld, CALL_TOOL_DECL, QQ_TURN_TTL_MS } from '../src/world.ts';
 import { readLatest } from '../src/history.ts';
@@ -70,21 +70,6 @@ function privateMsg(patch: Record<string, unknown> = {}) {
     ...patch,
   };
 }
-
-describe('配置解析', () => {
-  it('未知 mode 收敛成保守的 mention', () => {
-    expect(normalizeMode('mention')).toBe('mention');
-    expect(normalizeMode('all')).toBe('all');
-    expect(normalizeMode(undefined)).toBe('mention');
-    expect(normalizeMode('乱写')).toBe('mention');
-    expect(ASTRBOT_DEFAULTS.mode).toBe('mention');
-  });
-
-  it('称呼按中英文逗号切分并去空', () => {
-    expect(parseAliases('Coo, 库 ，小铃,, ')).toEqual(['Coo', '库', '小铃']);
-    expect(parseAliases(undefined)).toEqual([]);
-  });
-});
 
 describe('装配', () => {
   it('桥接令牌只存部署密钥，连接状态只返回设置状态', async () => {
@@ -163,7 +148,7 @@ describe('装配', () => {
     expect(parseFrame('{"t":"tick"}')).toEqual({ t: 'tick' });
   });
   it('连接面板只报告 World 自己的状态', async () => {
-    const { world, driver } = await mount({ wsUrl: 'ws://127.0.0.1:18099', mode: 'all' });
+    const { world, driver } = await mount({ wsUrl: 'ws://127.0.0.1:18099' });
     driver.self = { id: '10001', name: 'Coo' };
     driver.ownerIds = ['10001'];
     driver.tts = { ready: true, provider: 'edge_tts' };
@@ -219,14 +204,14 @@ describe('装配', () => {
   });
 
   it('连接面板拒绝没有的方法', async () => {
-    const { world } = await mount({ mode: 'all' });
+    const { world } = await mount();
     await expect(world.webUi().invoke?.('connection', 'save', [])).rejects.toThrow('没有这个方法');
   });
 });
 
 describe('版本显示', () => {
   it('连接面板右上角和状态工具使用同一个包版本', async () => {
-    const { world } = await mount({ mode: 'all' });
+    const { world } = await mount();
     const state = await world.webUi().invoke?.('connection', 'state', []) as { version: string };
     expect(state.version).toMatch(/^\d+\.\d+\.\d+/);
 
@@ -238,9 +223,9 @@ describe('版本显示', () => {
   });
 });
 
-describe('消息投递：B 全部消息', () => {
+describe('已接管消息按实例策略投递', () => {
   it('未点名的群消息也会投递，且走默认合批', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
     await Promise.resolve();
@@ -249,55 +234,55 @@ describe('消息投递：B 全部消息', () => {
     expect(host.events[0]?.type).toBe('astrbot.message');
     expect(host.events[0]?.text).toContain('小明');
     expect(host.events[0]?.text).toContain('在吗');
-    expect(host.pushOpts[0]).toBeUndefined();
+    expect(host.pushOpts[0]).toEqual({ trigger: 'debounce' });
   });
 
-  it('点名的消息立即投递', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+  it('点名标记不改变旧版消息的默认合批', async () => {
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ mentioned: true }));
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(host.pushOpts[0]).toEqual({ trigger: 'flush' });
+    expect(host.pushOpts[0]).toEqual({ trigger: 'debounce' });
     expect(host.events[0]?.text).toContain('@你');
   });
 });
 
 describe('消息投递：私聊触发', () => {
-  it('主人私聊立即投递', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+  it('主人私聊默认合批', async () => {
+    const { driver, host } = await mount();
     driver.emitMessage(privateMsg({ owner: true }));
     await Promise.resolve();
     await Promise.resolve();
 
     expect(host.events).toHaveLength(1);
-    expect(host.pushOpts[0]).toEqual({ trigger: 'flush' });
+    expect(host.pushOpts[0]).toEqual({ trigger: 'debounce' });
   });
 
   it('非主人私聊合批', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(privateMsg({ owner: false }));
     await Promise.resolve();
     await Promise.resolve();
 
     expect(host.events).toHaveLength(1);
-    expect(host.pushOpts[0]).toBeUndefined();
+    expect(host.pushOpts[0]).toEqual({ trigger: 'debounce' });
   });
 
   it('主人在群里没被叫到也合批', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ owner: true }));
     await Promise.resolve();
     await Promise.resolve();
 
     expect(host.events).toHaveLength(1);
-    expect(host.pushOpts[0]).toBeUndefined();
+    expect(host.pushOpts[0]).toEqual({ trigger: 'debounce' });
   });
 });
 
 describe('消息投递：World 不再按称呼过滤', () => {
   it('没被叫到也投递，由插件决定是否推送', async () => {
-    const { driver, host } = await mount({ mode: 'mention' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
     await Promise.resolve();
@@ -306,7 +291,7 @@ describe('消息投递：World 不再按称呼过滤', () => {
   });
 
   it('被 at 时投递并标记 @你', async () => {
-    const { driver, host } = await mount({ mode: 'mention' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ mentioned: true }));
     await Promise.resolve();
     await Promise.resolve();
@@ -316,7 +301,7 @@ describe('消息投递：World 不再按称呼过滤', () => {
   });
 
   it('World 不解析称呼，只使用插件传来的 mentioned', async () => {
-    const { driver, host } = await mount({ mode: 'mention', nameAliases: 'Coo,库' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ text: '库你在干嘛' }));
     await Promise.resolve();
     await Promise.resolve();
@@ -328,7 +313,7 @@ describe('消息投递：World 不再按称呼过滤', () => {
 
 describe('消息投递：边界', () => {
   it('World 关闭时一条都不投递', async () => {
-    const { driver, host } = await mount({ enabled: false, mode: 'all' });
+    const { driver, host } = await mount({ enabled: false });
     driver.emitMessage(groupMsg({ mentioned: true }));
     await Promise.resolve();
     await Promise.resolve();
@@ -337,7 +322,7 @@ describe('消息投递：边界', () => {
   });
 
   it('空正文的消息不投递', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ text: '   ' }));
     await Promise.resolve();
     await Promise.resolve();
@@ -346,7 +331,7 @@ describe('消息投递：边界', () => {
   });
 
   it('连接状态变化会写事件，且标为 internal', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitState(false);
     await Promise.resolve();
     await Promise.resolve();
@@ -359,16 +344,16 @@ describe('消息投递：边界', () => {
 
 describe('事件行格式：渠道在行首', () => {
   it('群消息以【QQ群 群名 时刻】开头，昵称带 QQ 号', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ id: 'm9', ts: '2026-10-27T18:52:00+08:00' }));
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(host.events[0]?.text).toBe('【QQ群 测试群 18:52】#m9 小明(QQ:42)：在吗');
+    expect(host.events[0]?.text.split('\n')[0]).toBe('【QQ群 测试群 18:52】#m9 小明(QQ:42)：在吗');
   });
 
   it('私聊以【QQ私聊 时刻】开头，不带 @你', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage({
       id: 'p9',
       ts: '2026-10-27T18:52:00+08:00',
@@ -385,7 +370,7 @@ describe('事件行格式：渠道在行首', () => {
   });
 
   it('主人在群里说话时，标记和号码在同一对括号里', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ owner: true, mentioned: true }));
     await Promise.resolve();
     await Promise.resolve();
@@ -394,7 +379,7 @@ describe('事件行格式：渠道在行首', () => {
   });
 
   it('通知也用同样的渠道头', async () => {
-    const { driver, host } = await mount({ mode: 'mention' });
+    const { driver, host } = await mount();
     driver.emitMessage({
       ...groupMsg({ id: '', text: '[撤回] 123 撤回了一条消息' }),
       notice: true,
@@ -405,9 +390,9 @@ describe('事件行格式：渠道在行首', () => {
     expect(host.events[0]?.text.startsWith('【QQ群 测试群 ')).toBe(true);
   });
 
-  it('需要回复的消息后面带一行渠道提示', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
-    driver.emitMessage(groupMsg({ mentioned: true }));
+  it('已接管的普通群消息也带回复渠道提示', async () => {
+    const { driver, host } = await mount();
+    driver.emitMessage(groupMsg());
     await Promise.resolve();
     await Promise.resolve();
     expect(host.events[0]?.text).toContain('回复这条 QQ 消息用 astrbot_send_message');
@@ -415,7 +400,7 @@ describe('事件行格式：渠道在行首', () => {
   });
 
   it('channelHint=false 时不加提示', async () => {
-    const { driver, host } = await mount({ mode: 'all', channelHint: false });
+    const { driver, host } = await mount({ channelHint: false });
     driver.emitMessage(groupMsg({ mentioned: true }));
     await Promise.resolve();
     await Promise.resolve();
@@ -431,7 +416,7 @@ describe('发消息工具', () => {
   }
 
   it('不指定会话时发回最后一条消息所在的会话', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
     settle(world, host);
@@ -443,7 +428,7 @@ describe('发消息工具', () => {
   });
 
   it('QQ 轮次里可以显式指定会话', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(privateMsg({
       umo: 'default:FriendMessage:999',
       conv: { kind: 'private', id: '999', umo: 'default:FriendMessage:999' },
@@ -458,7 +443,7 @@ describe('发消息工具', () => {
   });
 
   it('voice=true 会把语音意图传给桥，并按桥的回执说话', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
     settle(world, host);
@@ -473,7 +458,7 @@ describe('发消息工具', () => {
   });
 
   it('语音没有正文时直接失败', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     const out = await handlerOf(world, 'astrbot_send_message')(
       { voice: true },
       toolCtx(),
@@ -483,7 +468,7 @@ describe('发消息工具', () => {
   });
 
   it('没有会话可推断时如实失败', async () => {
-    const { host, world } = await mount({ mode: 'all' });
+    const { host, world } = await mount();
     settle(world, host);
     const out = await handlerOf(world, 'astrbot_send_message')({ text: '你好' }, toolCtx());
     const text = typeof out === 'string' ? out : out.text;
@@ -492,7 +477,7 @@ describe('发消息工具', () => {
   });
 
   it('这一轮没有 QQ 事件时，不带 conv_id 不允许发 QQ', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     // 没有 emitMessage，也没有 settle：模拟桌宠轮次
     world.onTurnEnded();
     const out = await handlerOf(world, 'astrbot_send_message')({ text: '去群里说' }, toolCtx());
@@ -501,7 +486,7 @@ describe('发消息工具', () => {
   });
 
   it('非 QQ 轮次显式给 conv_id，但没有主人 QQ 时拒绝', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     world.onTurnEnded();
     const out = await handlerOf(world, 'astrbot_send_message')(
       { text: '帮你转告', conv_kind: 'group', conv_id: '123456' },
@@ -513,7 +498,7 @@ describe('发消息工具', () => {
   });
 
   it('回复默认带上 UMO，发送端以 UMO 为主键', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ umo: 'default:GroupMessage:123456' }));
     await Promise.resolve();
     settle(world, host);
@@ -525,7 +510,7 @@ describe('发消息工具', () => {
   });
 
   it('一轮结束后，下一轮不再默认放行 QQ 出口', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
     settle(world, host);
@@ -537,7 +522,7 @@ describe('发消息工具', () => {
   });
 
   it('同一批有私聊和群时，不指定目标不发 QQ', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage({
       id: 'm-p',
       umo: 'default:FriendMessage:999',
@@ -565,7 +550,7 @@ describe('发消息工具', () => {
   });
 
   it('混合轮次不允许通过 conv_id 或 reply_to 选择其他身份', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage({
       id: 'm-p',
       umo: 'default:FriendMessage:999',
@@ -600,7 +585,7 @@ describe('发消息工具', () => {
   });
 
   it('只有 QQ 通知时，不建立轮次也不清上一轮', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     // 先有一条人话，再单独来一条通知：通知不清上一轮。
     world.onEventsSettled(
       [
@@ -635,7 +620,7 @@ describe('发消息工具', () => {
   });
 
   it('桥拒绝时回执带原因且标失败', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ umo: 'default:GroupMessage:123456' }));
     await Promise.resolve();
     settle(world, host);
@@ -649,7 +634,7 @@ describe('发消息工具', () => {
   });
 
   it('结果未知时明确提醒可能已发出，不要直接重试', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ umo: 'default:GroupMessage:123456' }));
     await Promise.resolve();
     settle(world, host);
@@ -664,7 +649,7 @@ describe('发消息工具', () => {
   });
 
   it('World 不再本地限流，发送频率交给插件', async () => {
-    const { driver, host, world } = await mount({ mode: 'all', maxSendsPerMinute: 1 });
+    const { driver, host, world } = await mount({ maxSendsPerMinute: 1 });
     driver.emitMessage(groupMsg({ umo: 'default:GroupMessage:123456' }));
     await Promise.resolve();
     settle(world, host);
@@ -678,7 +663,7 @@ describe('发消息工具', () => {
   });
 
   it('未连接时不发送', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
     settle(world, host);
@@ -702,7 +687,7 @@ describe('发图', () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
 
   it('有权限时把 log: 句柄解析成图发出去', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' }, 'log:abc123.jpg');
+    const { driver, host, world } = await mount({}, 'log:abc123.jpg');
     host.blobs.set('log:abc123.jpg', { bytes: jpeg, mime: 'image/jpeg' });
     driver.emitMessage(groupMsg({ canScreenshot: true }));
     await Promise.resolve();
@@ -720,7 +705,7 @@ describe('发图', () => {
   });
 
   it('通知不会撤销已经拿到的发图权限', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' }, 'log:abc123.jpg');
+    const { driver, host, world } = await mount({}, 'log:abc123.jpg');
     host.blobs.set('log:abc123.jpg', { bytes: jpeg, mime: 'image/jpeg' });
     driver.emitMessage(groupMsg({ canScreenshot: true }));
     await Promise.resolve();
@@ -736,7 +721,7 @@ describe('发图', () => {
   });
 
   it('没有权限时拒绝发图', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     host.blobs.set('log:abc123.jpg', { bytes: jpeg, mime: 'image/jpeg' });
     // 桥没有给 canScreenshot
     driver.emitMessage(groupMsg({ umo: 'default:GroupMessage:123456' }));
@@ -754,7 +739,7 @@ describe('发图', () => {
   });
 
   it('句柄不存在时如实失败', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ canScreenshot: true }));
     await Promise.resolve();
     settle(world, host);
@@ -769,7 +754,7 @@ describe('发图', () => {
   });
 
   it('既没正文也没图时不发', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     const out = await handlerOf(world, 'astrbot_send_message')({}, toolCtx());
     expect(driver.sent).toHaveLength(0);
     expect(typeof out === 'string' ? out : out.text).toContain('没有正文也没有图片');
@@ -778,7 +763,7 @@ describe('发图', () => {
 
 describe('入站图片', () => {
   it('帧里的图片变成事件附件', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage({
       ...groupMsg({ id: 'i1', text: '[图片]' }),
       images: [{ mime: 'image/jpeg', base64: Buffer.from([1, 2, 3]).toString('base64') }],
@@ -795,7 +780,7 @@ describe('入站图片', () => {
   });
 
   it('没有图片时不动事件形状', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
     await Promise.resolve();
@@ -805,7 +790,7 @@ describe('入站图片', () => {
 
 describe('通知事件', () => {
   it('撤回通知按上下文收下，只排队不叫醒', async () => {
-    const { driver, host } = await mount({ mode: 'mention' });
+    const { driver, host } = await mount();
     driver.emitMessage({
       ...groupMsg({ id: '', text: '[撤回] 123 撤回了一条消息' }),
       notice: true,
@@ -821,7 +806,7 @@ describe('通知事件', () => {
   });
 
   it('戳一戳不当成点名', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage({ ...groupMsg({ id: '', text: '[戳一戳] 1 戳了 2' }), notice: true });
     await Promise.resolve();
     await Promise.resolve();
@@ -842,7 +827,7 @@ describe('历史检索', () => {
     typeof out === 'string' ? out : out.text;
 
   it('消息行带平台消息号，便于引用回复', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ id: 'abc123' }));
     await Promise.resolve();
     await Promise.resolve();
@@ -850,7 +835,7 @@ describe('历史检索', () => {
   });
 
   it('UMO 会写进事件 meta，供历史和路由使用', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ umo: 'default:GroupMessage:123456' }));
     await Promise.resolve();
     await Promise.resolve();
@@ -858,7 +843,7 @@ describe('历史检索', () => {
   });
 
   it('读最近消息，按时间升序', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm1', text: '第一句' }));
     await Promise.resolve();
     driver.emitMessage(groupMsg({ id: 'm2', text: '第二句' }));
@@ -871,7 +856,7 @@ describe('历史检索', () => {
   });
 
   it('关键词搜索命中', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm1', text: '今天吃什么' }));
     await Promise.resolve();
     driver.emitMessage(groupMsg({ id: 'm2', text: '随便' }));
@@ -883,7 +868,7 @@ describe('历史检索', () => {
   });
 
   it('不同会话互不串台', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'g1', text: '在这个群', conv: { kind: 'group', id: '123456', umo: 'default:GroupMessage:123456' } }));
     await Promise.resolve();
     driver.emitMessage(
@@ -899,7 +884,7 @@ describe('历史检索', () => {
   });
 
   it('拒绝读取从未见过的会话', async () => {
-    const { world } = await mount({ mode: 'all' });
+    const { world } = await mount();
     const text = textOf(
       await handlerOf(world, 'astrbot_read_history')({ conv_id: '1', conv_kind: 'group' }, toolCtx()),
     );
@@ -907,7 +892,7 @@ describe('历史检索', () => {
   });
 
   it('别的会话命中再多，也不会把本会话的命中挤掉', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     // 先堆满别的会话的命中，让「先 grep 再过滤」的实现把本会话挤出去。
     for (let i = 0; i < 25; i++) {
       driver.emitMessage(
@@ -934,7 +919,7 @@ describe('历史检索', () => {
   });
 
   it('不会把别的会话的上下文当成命中的内容', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     driver.emitMessage(
       groupMsg({
         id: 'b1',
@@ -1046,10 +1031,10 @@ describe('QQ 组件入口', () => {
     settle(world, host);
     const handler = world.tools().find((tool) => tool.name === 'astrbot_read_message_component')!.handler;
     expect(await handler({ message_id: 'm1', path: [1], offset: 8 }, toolCtx()))
-      .toBe('【AstrBot 桥 · QQ 外部资料】\n转发中的原文');
+      .toContain('【AstrBot 桥 · QQ 外部资料】\n转发中的原文');
     expect(driver.toolCalls[0]).toMatchObject({
       name: 'cortico_read_message_component',
-      args: { message_id: 'm1', path: [1], offset: 8 },
+      args: { message_id: 'm1', path: [1], offset: 8, include_media: true },
       turn: 'm1',
     });
     const queueExternalEvents = vi.fn();
@@ -1074,6 +1059,97 @@ describe('QQ 组件入口', () => {
     });
     expect(await handler({ message_id: 'm1', path: [1, 2] }, toolCtx())).toContain('资料信息');
     expect(driver.toolCalls).toHaveLength(1);
+  });
+
+  it('展开引用的当前页时获取嵌套原件并保留可用的本地图片', async () => {
+    const { driver, host, world } = await mount();
+    const cached = 'log:quote-image.png';
+    host.blobs.set(cached, { mime: 'image/png', bytes: new Uint8Array([7, 8, 9]) });
+    driver.emitMessage(groupMsg({ segments: [
+      { type: 'reply', fields: { id: 'previous' }, children: [
+        { type: 'image', fields: { attachment: '0' } },
+        { type: 'nodes', fields: {}, children: [
+          { type: 'node', fields: {}, children: [
+            { type: 'file', fields: { media_state: 'deferred', name: '报告.pdf' } },
+          ] },
+        ] },
+      ] },
+    ] }));
+    host.events[0]!.blobs = [{ handle: cached, mime: 'image/png', fallbackText: '[图片]' }];
+    settle(world, host);
+    driver.toolResult = { ok: true, result: '1.2.1.1 文件 报告.pdf', files: [
+      { name: '报告.pdf', mime: 'application/pdf', base64: 'AQID' },
+    ] };
+    const read = toolHandler(world, 'astrbot_read_message_component');
+    const describe = await read({ message_id: 'm1', path: [1], include_media: false }, toolCtx());
+    expect(describe).toContain('转发');
+    expect(driver.toolCalls).toHaveLength(0);
+    const opened = await read({ message_id: 'm1', path: [1] }, toolCtx());
+    expect(driver.toolCalls[0]?.args).toMatchObject({ path: [1], offset: 0, include_media: true });
+    expect(opened).toMatchObject({
+      text: expect.stringContaining('当前模型无法直接读取这种格式。'),
+      blobs: [
+        { name: '报告.pdf', mime: 'application/pdf', bytes: Buffer.from([1, 2, 3]) },
+        { handle: cached },
+      ],
+    });
+    await read({ message_id: 'm1', path: [1, 2, 1, 1] }, toolCtx());
+    expect(driver.toolCalls.at(-1)?.args).toMatchObject({ path: [1, 2, 1, 1], include_media: true });
+  });
+
+  it('组件视频原件走宿主外部资料通道，并回报模型格式能力', async () => {
+    const { driver, host, world } = await mount();
+    host.modelFacts.accepts = () => true;
+    const convUmo = 'default:GroupMessage:123456';
+    driver.emitMessage(groupMsg({ segments: [{ type: 'video', fields: { media_state: 'deferred', name: '原片.mp4' } }] }));
+    settle(world, host);
+    const queueExternalEvents = vi.fn();
+    const ctx = { ...toolCtx(), queueExternalEvents };
+    driver.toolResult = { ok: true, result: '视频原件', files: [
+      { name: '原片.mp4', mime: 'video/mp4', base64: 'AQID' },
+    ] };
+    const read = toolHandler(world, 'astrbot_read_message_component');
+    expect(await read({ message_id: 'm1', path: [1] }, ctx)).toContain('外部资料');
+    expect(queueExternalEvents).toHaveBeenCalledWith([expect.objectContaining({
+      origin: 'external', type: 'astrbot.read_result', meta: { umo: convUmo },
+      text: expect.stringContaining('当前模型支持这种格式的输入。'),
+      blobs: [expect.objectContaining({ name: '原片.mp4', mime: 'video/mp4', bytes: Buffer.from([1, 2, 3]) })],
+    })]);
+    expect(host.pushOpts.at(-1)).toEqual({ deliver: false });
+  });
+
+  it('裸引用能展开同会话已经观察到的原文件并读取有限的 UTF-8 正文', async () => {
+    const { driver, host, world } = await mount();
+    const raw = Buffer.from('预算说明\n' + '内容。'.repeat(3500) + '不可见尾部', 'utf8');
+    driver.emitMessage(groupMsg({ id: 'prior', segments: [
+      { type: 'file', fields: { media_state: 'deferred', name: '预算.txt' } },
+    ] }));
+    driver.emitMessage(groupMsg({ segments: [{ type: 'reply', fields: { id: 'prior' } }] }));
+    settle(world, host);
+    driver.toolResult = {
+      ok: true, result: '文件原件', files: [{ name: '预算.txt', mime: 'text/plain', base64: raw.toString('base64') }],
+    };
+    const read = toolHandler(world, 'astrbot_read_message_component');
+    const inventory = await read({ message_id: 'm1', path: [1], include_media: false }, toolCtx());
+    expect(inventory).toContain('1.1 文件');
+    expect(driver.toolCalls).toHaveLength(0);
+    for (const path of [[1], [1, 1]]) {
+      const output = await read({ message_id: 'm1', path }, toolCtx());
+      expect(driver.toolCalls.at(-1)).toMatchObject({
+        args: { message_id: 'prior', path: [1], include_media: true }, turn: 'm1',
+      });
+      expect(output).toMatchObject({
+        text: expect.stringContaining('UTF-8 文本预览（已截断）'),
+        blobs: [{ name: '预算.txt', mime: 'text/plain' }],
+      });
+      if (typeof output === 'string') throw new Error('missing original attachment');
+      const body = output.text;
+      const original = output.blobs?.[0];
+      expect(original && 'bytes' in original && raw.equals(original.bytes)).toBe(true);
+      expect(body).toContain('预算说明');
+      expect(body).not.toContain('不可见尾部');
+      expect(body).not.toContain('�');
+    }
   });
 
   it('宿主支持外部投递时把获准的历史、转发正文和附件作为外部事件', async () => {
@@ -1115,7 +1191,7 @@ describe('主人与截图授权', () => {
   }
 
   it('owner=true 的消息标 主人', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ owner: true }));
     await Promise.resolve();
     await Promise.resolve();
@@ -1123,7 +1199,7 @@ describe('主人与截图授权', () => {
   });
 
   it('管理员但不是主人时不标主人', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ role: 'admin', owner: false }));
     await Promise.resolve();
     await Promise.resolve();
@@ -1131,7 +1207,7 @@ describe('主人与截图授权', () => {
   });
 
   it('普通成员的消息不带标记', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ role: 'member', owner: false, mentioned: true }));
     await Promise.resolve();
     await Promise.resolve();
@@ -1139,7 +1215,7 @@ describe('主人与截图授权', () => {
   });
 
   it('管理员给的授权会被下一个陌生人撤销', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' }, 'log:shot.jpg');
+    const { driver, host, world } = await mount({}, 'log:shot.jpg');
     host.blobs.set('log:shot.jpg', { bytes: new Uint8Array([1, 2, 3]), mime: 'image/jpeg' });
 
     driver.emitMessage(groupMsg({ owner: true, canScreenshot: true }));
@@ -1155,7 +1231,7 @@ describe('主人与截图授权', () => {
   });
 
   it('授权只在当前 QQ 轮次有效，桌宠轮次不能拿旧授权发图', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     host.blobs.set('log:shot.jpg', { bytes: new Uint8Array([1, 2, 3]), mime: 'image/jpeg' });
 
     driver.emitMessage(groupMsg({ id: 'admin1', owner: true, canScreenshot: true }));
@@ -1172,7 +1248,7 @@ describe('主人与截图授权', () => {
   });
 
   it('当前轮次的授权不能拿去给别的会话发图', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     host.blobs.set('log:shot.jpg', { bytes: new Uint8Array([1, 2, 3]), mime: 'image/jpeg' });
 
     driver.emitMessage(groupMsg({ id: 'admin1', owner: true, canScreenshot: true }));
@@ -1188,7 +1264,7 @@ describe('主人与截图授权', () => {
   });
 
   it('环境提示词区分 AstrBot 管理员与实际发言者', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     driver.ownerIds = ['10001', '10002'];
     const identity = world.envPromptVars()['astrbot.owner'];
     expect(identity).not.toContain('10001');
@@ -1196,21 +1272,21 @@ describe('主人与截图授权', () => {
   });
 
   it('桥未提供管理员名单时按实际消息来源描述', async () => {
-    const { world } = await mount({ mode: 'all' });
+    const { world } = await mount();
     expect(world.envPromptVars()['astrbot.owner']).toContain('发言者的身份以当前实例的原生消息为准');
   });
 });
 
 describe('环境提示词变量', () => {
   it('未连接与已连接给出不同的话', async () => {
-    const { world } = await mount({ mode: 'mention', nameAliases: 'Coo' });
+    const { world } = await mount();
     const vars = world.envPromptVars();
     expect(vars['astrbot.scope']).toContain('发送与工具权限由 AstrBot 校验');
     expect(vars['astrbot.connection']).toContain('已连上');
   });
 
   it('共享前缀不列出见过的会话', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     driver.emitMessage(groupMsg());
     await Promise.resolve();
 
@@ -1233,8 +1309,8 @@ describe('私聊与时间前缀', () => {
     };
   }
 
-  it('A 模式下私聊一律投递，不需要点名', async () => {
-    const { driver, host } = await mount({ mode: 'mention' });
+  it('私聊投递后保留真实点名标记', async () => {
+    const { driver, host } = await mount();
     driver.emitMessage(privateMsg());
     await Promise.resolve();
     await Promise.resolve();
@@ -1243,11 +1319,11 @@ describe('私聊与时间前缀', () => {
     expect(host.events[0]?.text).toContain('私聊');
     // 私聊不该带「@你」的标记
     expect(host.events[0]?.text).not.toContain('@你');
-    expect(host.events[0]?.meta?.mentioned).toBe(true);
+    expect(host.events[0]?.meta?.mentioned).toBe(false);
   });
 
   it('正文带 HH:MM 时间前缀', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitMessage(groupMsg({ ts: '2026-10-26T09:05:00+08:00' }));
     await Promise.resolve();
     await Promise.resolve();
@@ -1256,7 +1332,7 @@ describe('私聊与时间前缀', () => {
   });
 
   it('关掉 includeTime 就不带时间前缀', async () => {
-    const { driver, host } = await mount({ mode: 'all', includeTime: false });
+    const { driver, host } = await mount({ includeTime: false });
     driver.emitMessage(groupMsg({ ts: '2026-10-26T09:05:00+08:00' }));
     await Promise.resolve();
     await Promise.resolve();
@@ -1275,10 +1351,13 @@ describe('帧解析', () => {
       sender: { id: 7, name: '甲' },
       text: '嗨',
       mentioned: true,
+      deliveryTrigger: 'preempt',
     });
     expect(m?.conv).toEqual({ kind: 'group', id: '123', name: '群' });
     expect(m?.sender).toEqual({ id: '7', name: '甲' });
     expect(m?.mentioned).toBe(true);
+    expect(m?.deliveryTrigger).toBe('preempt');
+    expect(parseMessage({ conv: { kind: 'group', id: 123 }, deliveryTrigger: 'interrupt' })?.deliveryTrigger).toBeUndefined();
   });
 
   it('缺会话或缺 id 的帧丢弃', () => {
@@ -1357,7 +1436,7 @@ describe('工具桥接', () => {
   }
 
   it('带这一轮消息的身份调工具，并把结果回传', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm42', text: '点首歌' }));
     await Promise.resolve();
     settle(world, host);
@@ -1375,7 +1454,7 @@ describe('工具桥接', () => {
   });
 
   it('桌宠轮次没有主人 QQ 时不借上一条消息的身份', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm42' }));
     await Promise.resolve();
     settle(world, host);
@@ -1419,7 +1498,7 @@ describe('工具桥接', () => {
   });
 
   it('两个 QQ 会话混入同一批时不能借最后一条消息的工具权限', async () => {
-    const { driver, host, world } = await mount({ mode: 'mention' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm1', mentioned: true }));
     await Promise.resolve();
     driver.emitMessage(
@@ -1438,7 +1517,7 @@ describe('工具桥接', () => {
   });
 
   it('通知不会把默认回复会话带到别的群', async () => {
-    const { driver, host, world } = await mount({ mode: 'mention' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'a1', mentioned: true }));
     await Promise.resolve();
     driver.emitMessage({
@@ -1465,7 +1544,7 @@ describe('工具桥接', () => {
   });
 
   it('桥拒绝时把原因带回去', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm7' }));
     await Promise.resolve();
     settle(world, host);
@@ -1477,7 +1556,7 @@ describe('工具桥接', () => {
   });
 
   it('桥给了中文 note 时优先说人话，错误码放括号里', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm8' }));
     await Promise.resolve();
     settle(world, host);
@@ -1495,7 +1574,7 @@ describe('工具桥接', () => {
   });
 
   it('桥没给 note 时仍然显示错误码', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'm9' }));
     await Promise.resolve();
     settle(world, host);
@@ -1508,7 +1587,7 @@ describe('工具桥接', () => {
   });
 
   it('成功回执不受 note 逻辑影响', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'ma' }));
     await Promise.resolve();
     settle(world, host);
@@ -1530,7 +1609,7 @@ describe('工具桥接', () => {
   });
 
   it('状态工具说清这一轮是不是 QQ 轮次', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.tts = { ready: true, provider: 'edge_tts' };
 
     const first = await handlerOf(world, 'astrbot_status')({}, toolCtx());
@@ -1606,7 +1685,7 @@ describe('QQ 扩展不接管本地回复出口', () => {
   });
 
   it('只按本包事件判定：其他 World 的事件不会建立或延长 QQ 轮次', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     const local = {
       type: 'desktop-pet.message', source: 'desktop-pet', origin: 'external',
       text: '本地对话', meta: { via: 'chat', text: '本地对话' },
@@ -1629,7 +1708,7 @@ describe('QQ 扩展不接管本地回复出口', () => {
 
 describe('轮次判定：通知不建立也不污染 QQ 轮次', () => {
   it('[人话, 工具清单通知] 不算 mixed，正常发 QQ', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     world.onEventsSettled([humanEvent('m1'), toolNoticeEvent()], 'delivered');
 
     const out = await toolHandler(world, 'astrbot_send_message')({ text: '在的' }, toolCtx());
@@ -1639,7 +1718,7 @@ describe('轮次判定：通知不建立也不污染 QQ 轮次', () => {
   });
 
   it('[人话] 之后单独来 [QQ 通知]，发送仍回原群', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     world.onEventsSettled([humanEvent()], 'delivered');
     world.onEventsSettled([qqNoticeEvent()], 'delivered');
 
@@ -1650,7 +1729,7 @@ describe('轮次判定：通知不建立也不污染 QQ 轮次', () => {
   });
 
   it('纯通知（没有上一轮）不建立轮次，发送拒绝', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     world.onEventsSettled([qqNoticeEvent()], 'delivered');
 
     const out = await toolHandler(world, 'astrbot_send_message')({ text: '发一下' }, toolCtx());
@@ -1659,7 +1738,7 @@ describe('轮次判定：通知不建立也不污染 QQ 轮次', () => {
   });
 
   it('纯 astrbot.notice 保留上一轮 QQ 出口', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     world.onEventsSettled([humanEvent()], 'delivered');
     world.onEventsSettled([toolNoticeEvent()], 'delivered');
 
@@ -1707,7 +1786,7 @@ describe('工具身份：过期轮次不得回退 owner', () => {
 
   it('90s 间隔的连续工具调用靠 touchTurn 续期，不被 2 分钟 TTL 误伤', async () => {
     vi.useFakeTimers();
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     world.onEventsSettled([humanEvent('m42')], 'delivered');
 
     for (let i = 0; i < 3; i++) {
@@ -1721,7 +1800,7 @@ describe('工具身份：过期轮次不得回退 owner', () => {
 
   it('单个工具耗时超过 2 分钟，返回后仍续期', async () => {
     vi.useFakeTimers();
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     world.onEventsSettled([humanEvent('m42')], 'delivered');
 
     driver.callTool = async (name, args, turn, actor) => {
@@ -1747,7 +1826,7 @@ describe('工具身份：过期轮次不得回退 owner', () => {
 
 describe('会话参数：数字 conv_id 与失败回执', () => {
   async function twoConvs() {
-    const mounted = await mount({ mode: 'all' });
+    const mounted = await mount();
     const { driver, host } = mounted;
     driver.desktopSend = true;
     driver.emitMessage({
@@ -1800,7 +1879,7 @@ describe('会话参数：数字 conv_id 与失败回执', () => {
   });
 
   it('conv_id 为空串时回退当前轮', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: 'g1', umo: 'default:GroupMessage:222' }));
     await Promise.resolve();
     settle(world, host);
@@ -1822,7 +1901,7 @@ describe('会话参数：数字 conv_id 与失败回执', () => {
   });
 
   it('显式 conv_id 命中已知但无 UMO 的会话：拒发，不调用 driver.send', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage({
       ...groupMsg({ id: 'g3', text: '这个群没带 UMO' }),
       conv: { kind: 'group', id: '333', name: '丙群' },
@@ -1851,7 +1930,7 @@ describe('会话参数：数字 conv_id 与失败回执', () => {
   });
 
   it('历史仍可查没有 UMO 的最近会话（不误伤 allowLast）', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage({
       ...groupMsg({ id: 'g3', text: '这个群没带 UMO' }),
       conv: { kind: 'group', id: '333', name: '丙群' },
@@ -1910,13 +1989,14 @@ describe('历史与提示词（W-006 / W-015 / W-016）', () => {
   });
 
   it('桥通知会变成 astrbot.notice 事件', async () => {
-    const { driver, host } = await mount({ mode: 'all' });
+    const { driver, host } = await mount();
     driver.emitNotice({ kind: 'test', text: '桥推来的通知' });
     await Promise.resolve();
     await Promise.resolve();
     const last = host.events[host.events.length - 1];
     expect(last?.type).toBe('astrbot.notice');
     expect(last?.text).toContain('桥推来的通知');
+    expect(host.pushOpts.at(-1)).toEqual({ trigger: 'piggyback' });
   });
 
   it('提示词写明两条身份路径，不再说桌宠轮次调不了工具', () => {
@@ -1953,7 +2033,7 @@ const OWNER_PRIVATE = {
 
 /** 桥见过主人的私聊和一个群，然后结束 QQ 轮次，进入非 QQ 轮次。 */
 async function seenBridge(patch: Partial<AstrbotConfigSection> = {}) {
-  const mounted = await mount({ mode: 'all', ...patch });
+  const mounted = await mount({ ...patch });
   mounted.driver.desktopSend = true;
   mounted.driver.emitMessage({
     id: 'p1', umo: OWNER_PRIVATE.umo, conv: OWNER_PRIVATE,
@@ -2075,7 +2155,7 @@ describe('主动发送与 @', () => {
   });
 
   it('重启后由桥恢复的会话，可以直接主动发送', async () => {
-    const { driver, world } = await mount({ mode: 'all' });
+    const { driver, world } = await mount();
     driver.desktopSend = true;
     driver.emitReady([OWNER_PRIVATE, SEEN_GROUP]);
     await toolHandler(world, 'astrbot_send_message')(
@@ -2087,7 +2167,7 @@ describe('主动发送与 @', () => {
   });
 
   it('QQ 轮次照旧可以隐式回触发会话，并带上 at', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage({ ...groupMsg({ id: 'g2', text: '在吗' }), umo: SEEN_GROUP.umo, conv: SEEN_GROUP });
     await Promise.resolve();
     settle(world, host);
@@ -2106,7 +2186,7 @@ describe('主动发送与 @', () => {
 
 describe('Discord UMO', () => {
   it('keeps the user ID separate from the DM route and rejects a conflicting frame', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     const umo = 'discord-test:FriendMessage:600';
     const frame = {
       t: 'msg', channel: 'discord', umo, conv: { kind: 'private', id: '600' },
@@ -2129,7 +2209,7 @@ describe('Discord UMO', () => {
   });
 
   it('keeps history separate even when Discord and QQ have the same session ID', async () => {
-    const { driver, host, world } = await mount({ mode: 'all' });
+    const { driver, host, world } = await mount();
     driver.emitMessage(groupMsg({ id: '900', text: 'QQ 独有的内容' }));
     await Promise.resolve();
     settle(world, host);

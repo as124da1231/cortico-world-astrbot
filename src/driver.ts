@@ -33,6 +33,7 @@ export interface Conv {
 }
 
 export type BridgeChannel = string;
+export type ChatDeliveryTrigger = 'debounce' | 'preempt';
 
 export interface PlatformRoute {
   id: string;
@@ -46,6 +47,12 @@ export interface PlatformRoute {
   astrbotEnabled?: boolean;
   replyTextOnly?: boolean;
   replySupported?: boolean;
+  privateTrigger?: ChatDeliveryTrigger;
+  groupTrigger?: ChatDeliveryTrigger;
+}
+
+function readChatDeliveryTrigger(raw: unknown): ChatDeliveryTrigger | undefined {
+  return raw === 'debounce' || raw === 'preempt' ? raw : undefined;
 }
 
 function readPlatformRoutes(raw: unknown): PlatformRoute[] | undefined {
@@ -59,7 +66,12 @@ function readPlatformRoutes(raw: unknown): PlatformRoute[] | undefined {
     (entry.astrbotEnabled === undefined || typeof entry.astrbotEnabled === 'boolean') &&
     (entry.replyTextOnly === undefined || typeof entry.replyTextOnly === 'boolean') &&
     (entry.replySupported === undefined || typeof entry.replySupported === 'boolean') &&
-    typeof entry.enabled === 'boolean' && typeof entry.ownerBound === 'boolean');
+    typeof entry.enabled === 'boolean' && typeof entry.ownerBound === 'boolean')
+    .map(entry => ({
+      ...entry,
+      privateTrigger: readChatDeliveryTrigger(entry.privateTrigger),
+      groupTrigger: readChatDeliveryTrigger(entry.groupTrigger),
+    }));
 }
 
 /** 桥推进来的一条消息。字段保持扁平，语义由 World 解释。 */
@@ -84,8 +96,10 @@ export interface BridgeMessage {
   segments?: MessageSegment[];
   /** The bridge is using native images and permits same-conversation archive fallback. */
   quoteImageHistory?: boolean;
-  /** 这条消息是否点了名（@ 或叫到称呼）。由桥判断并如实告知。 */
+  /** 桥报告的原生 @ 标记，供显示。 */
   mentioned?: boolean;
+  /** AstrBot 为该实例和会话类别选定的投递方式。 */
+  deliveryTrigger?: ChatDeliveryTrigger;
   /** 桥允许这条消息的发送者要截图；没有这个字段一律当作不允许。 */
   canScreenshot?: boolean;
   /** 说话人在 AstrBot 那边是不是管理员（工具权限，不等于主人）。 */
@@ -150,6 +164,12 @@ export interface ToolActor {
   kind: 'desktop';
 }
 
+interface ComponentFile {
+  name: string;
+  mime: string;
+  base64: string;
+}
+
 /** 一次工具调用的回执。 */
 export interface ToolResult {
   uncertain?: boolean;
@@ -158,6 +178,8 @@ export interface ToolResult {
   result?: string;
   images?: OutgoingImage[];
   audio?: { mime: string; base64: string; name: string };
+  files?: ComponentFile[];
+  filesIncomplete?: boolean;
   /** ok 为 false 时的原因（稳定错误码，例如 tool_failed）。 */
   error?: string;
   /**
@@ -835,9 +857,15 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       const ok = frame.ok === true;
       const images = ok ? parseImages(frame.images) : undefined;
       const audio = ok ? parseAudio(frame.audio) : undefined;
+      const files = ok ? parseComponentFiles(frame.files) : undefined;
+      const filesIncomplete = Array.isArray(frame.files) && frame.files.length > (files?.length ?? 0);
       call.resolve(
         ok
-          ? { ok: true, result: String(frame.result ?? ''), ...(images ? { images } : {}), ...(audio ? { audio } : {}) }
+          ? {
+              ok: true, result: String(frame.result ?? ''),
+              ...(images ? { images } : {}), ...(audio ? { audio } : {}), ...(files ? { files } : {}),
+              ...(filesIncomplete ? { filesIncomplete: true } : {}),
+            }
           : {
               ok: false,
               error: String(frame.error ?? '桥拒绝了这次工具调用'),
@@ -1136,6 +1164,7 @@ export function parseMessage(frame: Record<string, unknown>): BridgeMessage | nu
     segments: parseSegments(frame.segments),
     quoteImageHistory: frame.quote_image_history === true,
     mentioned: frame.mentioned === true,
+    deliveryTrigger: readChatDeliveryTrigger(frame.deliveryTrigger),
     canScreenshot: (frame.can as Record<string, unknown> | undefined)?.screenshot === true,
     role,
     // 旧版桥没有 owner：那时「管理员」就是主人，保持原样。
@@ -1193,4 +1222,31 @@ function parseAudio(raw: unknown): ToolResult['audio'] {
   const name = AUDIO_NAMES.get(mime);
   if (!name || !base64 || base64.length > 8 * 1024 * 1024 || base64.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) return undefined;
   return { mime, base64, name };
+}
+
+const COMPONENT_FILE_LIMIT = 2;
+const COMPONENT_FILE_BYTES = 6 * 1024 * 1024;
+const COMPONENT_MIME = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+
+function parseComponentFiles(raw: unknown): ComponentFile[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const files: ComponentFile[] = [];
+  let remaining = COMPONENT_FILE_BYTES;
+  for (const item of raw.slice(0, COMPONENT_FILE_LIMIT)) {
+    if (!item || typeof item !== 'object') continue;
+    const { name, mime, base64 } = item as Record<string, unknown>;
+    if (typeof name !== 'string' || typeof mime !== 'string' || typeof base64 !== 'string') continue;
+    const safeMime = mime.trim().toLowerCase();
+    if (safeMime.length > 100 || !COMPONENT_MIME.test(safeMime)) continue;
+    if (!base64 || base64.length > Math.ceil(remaining / 3) * 4 || base64.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) continue;
+    const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+    const byteLength = base64.length / 4 * 3 - padding;
+    if (byteLength > remaining) continue;
+    const fileName = (name.split(/[\\/]/).at(-1) ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069[\]]/g, '_')
+      .trim().slice(0, 180);
+    files.push({ name: fileName && fileName !== '.' && fileName !== '..' ? fileName : 'attachment', mime: safeMime, base64 });
+    remaining -= byteLength;
+  }
+  return files.length ? files : undefined;
 }

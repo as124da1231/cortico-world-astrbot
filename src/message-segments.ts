@@ -58,11 +58,14 @@ function isForward(segment: MessageSegment): boolean {
   return segment.type === 'forward' || (segment.type === 'json' && !!segment.fields.forward_id);
 }
 
-export function needsBridge(segment: MessageSegment): boolean {
+function isMediaSegment(segment: MessageSegment): boolean {
+  return segment.type === 'image' || segment.type === 'record' || segment.type === 'video' || segment.type === 'file';
+}
+
+export function needsBridge(segment: MessageSegment, includeMedia: boolean): boolean {
   return !segment.children?.length && (
-    (isForward(segment) && !!(segment.fields.id || segment.fields.forward_id)) || (
-      (segment.type === 'image' || segment.type === 'record') && segment.fields.media_state === 'deferred'
-    )
+    (isForward(segment) && !!(segment.fields.id || segment.fields.forward_id)) ||
+    (includeMedia && isMediaSegment(segment) && segment.fields.media_state === 'deferred')
   );
 }
 
@@ -88,14 +91,13 @@ function brief(segment: MessageSegment, index?: number): string {
   const label = isForward(segment) ? '合并转发' : LABEL[type];
   let detail = fields.title || fields.name || fields.result || fields.summary || fields.id || fields.kind || '';
   if (type === 'reply') {
-    const isMedia = (child: MessageSegment) => child.type === 'image' || child.type === 'record';
-    const text = fields.text || segment.children?.filter((child) => !isMedia(child)).map((child) => brief(child)).join(' ') || '';
+    const text = fields.text || segment.children?.filter((child) => !isMediaSegment(child)).map((child) => brief(child)).join(' ') || '';
     detail = [fields.name, text || (fields.id ? `#${fields.id}` : '')].filter(Boolean).join(' ');
-    const media = segment.children?.filter(isMedia).map((child) => brief(child)).join(' ') || '';
+    const media = segment.children?.filter(isMediaSegment).map((child) => brief(child)).join(' ') || '';
     return `[${label}${position}] ${[trim(detail, 126), trim(media, 600)].filter(Boolean).join(' ')}`.trimEnd();
   }
   if (type === 'unknown') detail = [fields.kind, fields.text].filter(Boolean).join(' ');
-  const value = fields.media_state === 'deferred' ? '可打开查看' : detail;
+  const value = fields.media_state === 'deferred' ? [detail, '可打开查看'].filter(Boolean).join(' · ') : detail;
   return `[${label}${position}]${value ? ` ${trim(value.replace(/\s+/g, ' '), 126)}` : ''}`;
 }
 

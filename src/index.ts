@@ -3,4 +3,4 @@ import { ASTRBOT } from './definition.ts';
 
 export default ASTRBOT;
 export { ASTRBOT };
-export type { AstrbotConfigSection, AstrbotMode } from './config.ts';
+export type { AstrbotConfigSection } from './config.ts';

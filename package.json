@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-astrbot",
-  "version": "1.3.13",
+  "version": "1.3.14",
   "type": "module",
   "description": "通过 AstrBot 把 QQ、企业微信、Discord 等接入 Coo 主对话，手机接着电脑聊，权限按机器人实例管理。",
   "license": "MIT",
@@ -45,7 +45,7 @@
       }
     },
     "describe": "describe.json",
-    "webUiClient": "dist/webui-5f929a33a8f2.js",
+    "webUiClient": "dist/webui-2108d363d9f8.js",
     "webUiStyle": "dist/webui-7b650de47f39.css",
     "screenshots": [
       "assets/market/coo-bridge-overview.webp"

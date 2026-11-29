@@ -451,6 +451,40 @@ describe('工具失败回执', () => {
   });
 });
 
+it('通过 WebSocket 接收普通文件和视频，并按字节总量限制附件', async () => {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>(resolve => wss.once('listening', resolve));
+  const port = (wss.address() as { port: number }).port;
+  const pdf = { name: '报告.pdf', mime: 'application/pdf', base64: 'AQID' };
+  const video = { name: '片段.mp4', mime: 'video/mp4', base64: 'BAUG' };
+  const full = { ...video, base64: Buffer.alloc(6 * 1024 * 1024).toString('base64') };
+  const fixtures = [
+    [{ ...pdf, name: '../资料/[报告].pdf' }, video],
+    [full, pdf],
+    [{ ...video, base64: '?bad' }, pdf, video],
+  ];
+  wss.on('connection', client => {
+    client.on('message', raw => {
+      const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+      if (frame.t === 'tool') client.send(JSON.stringify({
+        t: 'tool-ack', rid: frame.rid, ok: true, result: '附件', files: fixtures.shift(),
+      }));
+    });
+  });
+
+  const driver = new AstrbotBridgeDriver({ wsUrl: `ws://127.0.0.1:${port}`, heartbeatMs: 0 });
+  try {
+    await driver.start();
+    const tool = () => driver.callTool('cortico_read_message_component', {}, 'm1');
+    expect(await tool()).toEqual({ ok: true, result: '附件', files: [{ ...pdf, name: '_报告_.pdf' }, video] });
+    expect(await tool()).toEqual({ ok: true, result: '附件', files: [full], filesIncomplete: true });
+    expect(await tool()).toEqual({ ok: true, result: '附件', files: [pdf], filesIncomplete: true });
+  } finally {
+    await driver.stop();
+    await new Promise<void>(resolve => wss.close(() => resolve()));
+  }
+});
+
 describe('非法 UMO 回退（G-004）', () => {
   it('带着 conv 的非法 UMO 按 conv 记账，通知不丢', () => {
     const msg = parseMessage({
