@@ -88,6 +88,9 @@ function diagnosticsCard(
   card.el.classList.add('astrbot-diagnostics');
   card.body.append(
     ui.kv(st.connected ? [
+      { k: '协议', v: st.health ? `v${st.health.protocol}` : '未上报' },
+      { k: '排队回执', v: st.queuedReceiptSupported ? '支持' : '未启用' },
+      { k: '只读插件服务', v: st.health?.service ? '已注册' : '未注册' },
       { k: '自报身份', v: st.self?.name || st.self?.id || '—' },
       { k: '语音回复（TTS）', v: st.tts.ready ? st.tts.provider || '可用' : '不可用' },
       { k: '可用工具', v: `${st.tools} 个` },
@@ -381,6 +384,7 @@ export const connectionPanel: WebUiPanel = {
           || state.wsUrl !== snapshot.wsUrl || state.activeWsUrl !== snapshot.activeWsUrl || state.tokenSet !== snapshot.tokenSet
           || state.ownerTools !== snapshot.ownerTools || state.desktopSend !== snapshot.desktopSend
           || state.connectionError !== snapshot.connectionError
+          || state.health?.plugin !== snapshot.health?.plugin || state.health?.core !== snapshot.health?.core
           || state.self?.name !== snapshot.self?.name || state.self?.id !== snapshot.self?.id
           || state.tts.ready !== snapshot.tts.ready
           || state.tts.provider !== snapshot.tts.provider || state.tools !== snapshot.tools
@@ -408,6 +412,26 @@ export const connectionPanel: WebUiPanel = {
         );
         summaryLine.append(endpoint, settings.retry);
         summary.append(ui.section('连接状态'), summaryLine);
+        if (st.connected && st.health) {
+          const h = st.health;
+          summary.append(ui.h('div', 'astrbot-versions', `AstrBot ${h.core || '未知'}  →  桥 ${h.plugin}  →  Coo World ${st.version}`));
+          if (h.plugin !== st.version) summary.append(ui.msgline('两端版本不同，部分功能可能不可用。', true));
+          const result = ui.msgline('只检查两端通信，不向聊天会话发送消息。');
+          result.setAttribute('role', 'status');
+          const test = ui.button('检测链路', { size: 'sm', onClick: async () => {
+            test.disabled = true;
+            result.textContent = '正在等待桥返回回执…';
+            try {
+              const { elapsedMs } = await ctx.invoke<{ elapsedMs: number }>('probe');
+              result.textContent = `双向通信正常 · 往返 ${elapsedMs} ms`;
+              result.classList.remove('bad');
+            } catch (e) {
+              result.textContent = e instanceof Error ? e.message : '检测失败';
+              result.classList.add('bad');
+            } finally { test.disabled = false; }
+          }});
+          summary.append(test, result);
+        }
         if (st.connected && st.activeWsUrl && st.activeWsUrl !== st.wsUrl) {
           summary.append(ui.msgline('新地址已保存，重新连接后生效。'));
         }

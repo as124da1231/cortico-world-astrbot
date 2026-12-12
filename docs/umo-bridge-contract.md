@@ -398,6 +398,8 @@ type Conv = {
 
 | World | 插件 | 行为 |
 |---|---|---|
+| 1.3.15 | 1.3.15 | 协议 v3。World 在 `hello` 携带 `worldVersion` 与 `capabilities.bridge_health`。桥在 `ready` 和 `tick` 中下发 `health`，在 `platformRoutes` 中给出实例 `scope`。 |
+| 1.3.15 | 1.3.14 | 沿用 v3 握手。缺少健康数据时不会发起 `health-probe`。 |
 | 1.3.9 | 1.3.9 | 协议 v3，模式同步后接管。两种模式均使用原版 Coo 的主会话 |
 | 1.3.9 | 1.3.8 或更早 | 协议版本不匹配，桥接不可用 |
 | 1.3.8 或更早 | 1.3.9 | 协议版本不匹配，桥接不可用 |

@@ -8,6 +8,7 @@
  * 断线按指数退避重连，重连期间 stop() 能干净退出。
  */
 import WebSocket from 'ws';
+import { EXTENSION_VERSION } from './version.ts';
 import type { Logger } from 'cortico/core/types.ts';
 import { nullLogger } from 'cortico/core/util.ts';
 import { parseSegments, type MessageSegment } from './message-segments.ts';
@@ -35,6 +36,24 @@ export interface Conv {
 export type BridgeChannel = string;
 export type ChatDeliveryTrigger = 'debounce' | 'preempt';
 
+export interface BridgeHealth {
+  core: string; plugin: string; service: boolean; protocol: number; pending: number;
+  stats: Record<string, number>;
+}
+
+function readHealth(raw: unknown): BridgeHealth | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const r = raw as Record<string, unknown>;
+  const version = (x: unknown) => typeof x === 'string' && /^\d+\.\d+\.\d+[.a-z0-9-]{0,18}$/i.test(x) ? x : '';
+  if (!version(r.plugin) || r.protocol !== 3) return;
+  const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  const stats: Record<string, number> = {};
+  for (const key of ['accepted','sent','failed','skipped','delivery_unknown','send_unknown']) {
+    stats[key] = count((r.stats as Record<string, unknown> | null)?.[key]);
+  }
+  return { core: version(r.core), plugin: version(r.plugin), protocol: 3, service: r.service === true, pending: count(r.pending), stats };
+}
+
 export interface PlatformRoute {
   id: string;
   channel: string;
@@ -49,6 +68,7 @@ export interface PlatformRoute {
   replySupported?: boolean;
   privateTrigger?: ChatDeliveryTrigger;
   groupTrigger?: ChatDeliveryTrigger;
+  scope?: { ready: boolean; group: string; private: string; excluded: number; hint: string };
 }
 
 function readChatDeliveryTrigger(raw: unknown): ChatDeliveryTrigger | undefined {
@@ -69,6 +89,9 @@ function readPlatformRoutes(raw: unknown): PlatformRoute[] | undefined {
     typeof entry.enabled === 'boolean' && typeof entry.ownerBound === 'boolean')
     .map(entry => ({
       ...entry,
+      scope: entry.scope && typeof entry.scope.ready === 'boolean' && typeof entry.scope.group === 'string'
+        && typeof entry.scope.private === 'string' && typeof entry.scope.hint === 'string'
+        && Number.isSafeInteger(entry.scope.excluded) ? entry.scope : undefined,
       privateTrigger: readChatDeliveryTrigger(entry.privateTrigger),
       groupTrigger: readChatDeliveryTrigger(entry.groupTrigger),
     }));
@@ -106,6 +129,8 @@ export interface BridgeMessage {
   role?: 'admin' | 'member';
   /** 说话人是不是主人。缺省时退回「管理员即主人」的旧行为。 */
   owner?: boolean;
+  /** 是否为完整模式可跨会话操作的已认证管理员私聊。 */
+  isAdminPrivate?: boolean;
   /** 随消息一起来的图片；只有本端自报能读图时桥才会带。 */
   images?: Array<{ mime: string; base64: string }>;
   /** 没取到的图片及原因，按消息里的出现顺序。
@@ -194,6 +219,8 @@ export interface OutgoingImage {
   mime: string;
   /** 不带 data: 前缀的 base64。 */
   base64: string;
+  /** 区分桌面隐私截图与会话内表情包复用。 */
+  source?: 'screenshot' | 'chat_sticker';
 }
 
 /**
@@ -208,6 +235,8 @@ export interface BridgeDriver {
   readonly modeRevision?: string;
   readonly historyId?: string;
   readonly pendingDelivery?: boolean;
+  readonly health?: BridgeHealth;
+  probe?(): Promise<number>;
   changeMode?(mode: BridgeMode): Promise<void>;
   readonly self?: { id?: string; name?: string };
   /** 桥报来的管理员 QQ 号；空数组表示还没收到。 */
@@ -233,7 +262,7 @@ export interface BridgeDriver {
   start(): Promise<void>;
   stop(): Promise<void>;
   send(conv: Conv, text: string, replyTo?: string, image?: OutgoingImage, voice?: boolean, at?: readonly string[],
-    authority?: { turn: string; actor?: ToolActor }): Promise<SendResult>;
+    authority?: { turn: string; actor?: ToolActor; originUmo?: string; faces?: readonly number[] }): Promise<SendResult>;
   /** 调一个桥那边启用的工具；turn 是触发这一轮的消息 id。 */
   callTool(
     name: string,
@@ -242,6 +271,7 @@ export interface BridgeDriver {
     actor?: ToolActor,
     umo?: string,
     instance?: string,
+    originUmo?: string,
   ): Promise<ToolResult>;
 }
 
@@ -324,6 +354,29 @@ export class AstrbotBridgeDriver implements BridgeDriver {
   private readonly log: Logger;
   historyId?: string;
   pendingDelivery = false;
+  health?: BridgeHealth;
+  private healthProbe?: { rid: string; finish: (error?: string) => void };
+
+  async probe(): Promise<number> {
+    const socket = this.ws;
+    if (!this.connected || !socket || socket.readyState !== WebSocket.OPEN) throw new Error('请先连接 AstrBot');
+    if (!this.health) throw new Error('当前桥未提供链路检测');
+    if (this.healthProbe) throw new Error('正在检测链路');
+    const start = performance.now();
+    const rid = 'p-' + Date.now().toString(36);
+    return new Promise<number>((resolve, reject) => {
+      const finish = (error?: string) => {
+        clearTimeout(timer);
+        this.healthProbe = undefined;
+        if (error) reject(new Error(error));
+        else resolve(Math.max(0, Math.round(performance.now() - start)));
+      };
+      const timer = setTimeout(() => finish('5 秒内未收到回执，请检查连接'), 5000);
+      this.healthProbe = { rid, finish };
+      try { socket.send(JSON.stringify({ t: 'health-probe', rid })); }
+      catch { finish('发送检测请求失败'); }
+    });
+  }
   private ws?: WebSocket;
   private stopped = true;
   private backoffMs: number;
@@ -429,6 +482,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
     actor?: ToolActor,
     umo?: string,
     instance?: string,
+    originUmo?: string,
   ): Promise<ToolResult> {
     return new Promise((resolve) => {
       const ws = this.ws;
@@ -449,7 +503,8 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       this.pendingTools.set(rid, { resolve, timer });
       try {
         ws.send(JSON.stringify({ t: 'tool', rid, name, args, turn, umo,
-          modeRevision: this.modeRevision, ...(actor ? { actor } : {}), ...(instance ? { instance } : {}) }));
+          modeRevision: this.modeRevision, ...(actor ? { actor } : {}), ...(instance ? { instance } : {}),
+          ...(originUmo ? { originUmo } : {}) }));
       } catch (err) {
         clearTimeout(timer);
         this.pendingTools.delete(rid);
@@ -501,7 +556,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
    * 由 World 把它写成失败回执，不抛错。
    */
   send(conv: Conv, text: string, replyTo?: string, image?: OutgoingImage, voice?: boolean, at?: readonly string[],
-    authority?: { turn: string; actor?: ToolActor }): Promise<SendResult> {
+    authority?: { turn: string; actor?: ToolActor; originUmo?: string; faces?: readonly number[] }): Promise<SendResult> {
     if (conv.umo) {
       const parsed = parseUmo(conv.umo);
       if (!parsed) return Promise.resolve({ ok: false, error: 'invalid_umo' });
@@ -542,7 +597,8 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       };
       if (replyTo) frame.replyTo = replyTo;
       if (at && at.length > 0) frame.at = [...at];
-      if (image) frame.image = { mime: image.mime, base64: image.base64 };
+      if (authority?.faces && authority.faces.length > 0) frame.faces = [...authority.faces];
+      if (image) frame.image = { mime: image.mime, base64: image.base64, ...(image.source ? { source: image.source } : {}) };
       if (voice) frame.voice = true;
       try {
         ws.send(JSON.stringify(frame));
@@ -581,6 +637,8 @@ export class AstrbotBridgeDriver implements BridgeDriver {
     const handshakeMs = this.opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.historyId = undefined;
     this.pendingDelivery = false;
+    this.health = undefined;
+    this.healthProbe?.finish('连接已断开');
     this.ownerTools = false;
     this.desktopSend = false;
     this.ownerBound = false;
@@ -637,7 +695,8 @@ export class AstrbotBridgeDriver implements BridgeDriver {
             t: 'hello',
             v: 3,
             name: 'Cortico',
-            capabilities,
+            worldVersion: EXTENSION_VERSION,
+            capabilities: { ...capabilities, bridge_health: true },
           }),
         );
       } catch (err) {
@@ -780,6 +839,15 @@ export class AstrbotBridgeDriver implements BridgeDriver {
 
     const t = typeof frame.t === 'string' ? frame.t : '';
 
+    if (t === 'health-reply') {
+      if (this.connected && this.healthProbe && this.healthProbe.rid === frame.rid) {
+        const health = readHealth(frame.health);
+        if (health) this.health = health;
+        this.healthProbe.finish(health ? undefined : '回执格式无效');
+      }
+      return;
+    }
+
     if (t === 'mode-status') {
       if (frame.mode !== 'full' && frame.mode !== 'safe' || typeof frame.modeRevision !== 'string') return;
       if (this.opts.requireModeSync && (this.modeOffer?.mode !== frame.mode || this.modeOffer.revision !== frame.modeRevision)) return;
@@ -811,6 +879,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
 
     // 旧桥的心跳只刷新活跃时间。新版心跳还同步 AstrBot 的实例列表。
     if (t === 'tick') {
+      if (this.connected && frame.health) this.health = readHealth(frame.health);
       if (this.connected && this.opts.getCapabilities) {
         const images = this.opts.getCapabilities().images === true;
         if (images !== this.lastAdvertisedImages) {
@@ -911,6 +980,7 @@ export class AstrbotBridgeDriver implements BridgeDriver {
       this.connectionError = undefined;
       this.historyId = typeof frame.historyId === 'string' && /^[0-9a-f]{32}$/.test(frame.historyId) ? frame.historyId : undefined;
       this.pendingDelivery = frame.pendingDelivery === true;
+      this.health = readHealth(frame.health);
       this.ownerTools = frame.ownerTools === true;
       this.desktopSend = frame.desktopSend === true;
       this.ownerBound = frame.ownerBound === true;
@@ -1169,6 +1239,9 @@ export function parseMessage(frame: Record<string, unknown>): BridgeMessage | nu
     role,
     // 旧版桥没有 owner：那时「管理员」就是主人，保持原样。
     owner: frame.owner === true || (frame.owner === undefined && role === 'admin'),
+    isAdminPrivate: typeof frame.isAdminPrivate === 'boolean'
+      ? frame.isAdminPrivate && kind === 'private'
+      : ((frame.owner === true || (frame.owner === undefined && role === 'admin')) && kind === 'private'),
     images: parseImages(frame.images),
     imageErrors: parseImageErrors(frame.image_errors),
     notice: frame.kind === 'notice',

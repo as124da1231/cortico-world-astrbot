@@ -1,5 +1,13 @@
 node_modules/
-dist/
+/tests/
+/shared/umo-vectors.json
+vitest.config.ts
+__pycache__/
+*.py[cod]
+/.venv/
+/.runtime/
+/data/
+/models/
 coverage/
 
 # 本地部署产物

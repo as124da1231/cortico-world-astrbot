@@ -1,5 +1,7 @@
 # cortico-world-astrbot
 
+**当前版本 1.3.15，配套 AstrBot 桥插件 1.3.15，协议 v3。**
+
 <img src="./assets/icon.png" width="88" alt="AstrBot · QQ" align="right">
 
 QQ + AstrBot + Coo：不用换 QQ，不用搬 AstrBot 插件，只把「说话的人」换成 Coo。
@@ -8,7 +10,7 @@ QQ 里的人继续在群和私聊里说话；AstrBot 继续管账号、插件、
 
 在 QQ 私聊可以接着 Coo 桌面聊。完整模式可开放指定 QQ 群和私聊，沿用 AstrBot 的唤醒规则，支持回复时 @ 成员、调用已授权的 AstrBot 工具，以及从桌面以机器人身份给已授权会话发消息。两种模式都沿用当前 Coo 的人格、模型和主会话。
 
-**当前版本 1.3.14，配套 AstrBot 桥插件 1.3.14。** [查看全尺寸功能卡](./assets/market/coo-bridge-overview.webp)。
+[查看 1.3.15 控制台示例](./assets/market/coo-bridge-overview.webp)
 
 项目地址：[as124da1231/cortico-world-astrbot](https://github.com/as124da1231/cortico-world-astrbot)。
 
@@ -90,6 +92,13 @@ corepack pnpm add cortico-world-astrbot
 1. 在 AstrBot 的「Coo 桥控制台 → 实例接入」为当前机器人选择完整模式，设置会话范围并确认。两端同步后，获准会话可以使用 Coo 主会话，回复可能提到 Coo 桌面对话内容。
 2. 按需在 AstrBot 选择工具白名单，分别授权桌面工具及机器人主动发送的目标。桌面权限通过同一枚桥接令牌接入。同机用户要启用这些桌面能力，也在两端配置这枚令牌。
 3. 需要 QQ 语音转写、语音回复或视觉转述时，在 AstrBot 选好相应的服务。图片、语音原件和附件的实际可读范围取决于 QQ 适配器、附件是否仍可下载与 Coo 当前模型的输入能力。
+
+### 升级至 1.3.15
+
+1. 在 AstrBot 更新 Coo 桥插件，在 Coo 安装 `cortico-world-astrbot@1.3.15`。按各自界面提示重载插件或重启服务。
+2. 在「连接」核对 AstrBot、桥和 World 版本。点「检测链路」可测量双向通信耗时，不向聊天会话发消息。旧桥未上报健康状态时按钮会隐藏。
+3. 在「平台实例」检查私聊、群聊和屏蔽数量。某个实例显示「待配置」时，打开 AstrBot 的「实例接入」查看原因。需要调整时，私聊和群聊可分别选择合批或抢占。
+4. 从 1.3.14 升级后可使用会话名解析、组件续读和 QQ 消息操作。各项能力仍受实例授权和适配器支持范围限制，详见[更新日志](CHANGELOG.md)。
 
 ### 升级至 1.3.14
 
@@ -324,10 +333,10 @@ World 侧还有自己的本地校验，不会把帧发出去：QQ 轮次已过�
 ```bash
 corepack pnpm install
 corepack pnpm typecheck
-corepack pnpm test
+corepack pnpm build:web
 ```
 
-当前 Vitest 共 141 个用例（world 127 + driver 14），全部通过。
+构建会更新 `dist` 下的网页资源和 `package.json` 中对应的文件名。npm 包包含构建好的网页资源。
 
 装进实例验证（在 Cortico 检出根下）：
 

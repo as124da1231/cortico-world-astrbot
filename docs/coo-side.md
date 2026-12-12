@@ -246,10 +246,10 @@ GET http://127.0.0.1:17788/api/worlds
 
 ```bash
 pnpm typecheck
-pnpm test
+pnpm build:web
 ```
 
-当前 Vitest 共 134 个用例（world 120 + driver 14），全部通过。覆盖：
+在 Coo 中打开「连接 → 检测链路」确认两端能收发回执。以下功能需要按实际场景单独核对。
 
 ```text
 连接与重连（含 token 错时的 10s 退避）

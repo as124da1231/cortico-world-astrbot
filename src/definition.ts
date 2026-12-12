@@ -59,6 +59,14 @@ export const ASTRBOT: WorldDefinition<AstrbotConfigSection> = {
         zh: '按消息号和组件路径读取引用、合并转发及可取得的附件原件。',
         en: 'Reads quotes, merged forwards and available original attachments by message ID and component path.',
       },
+      astrbot_react_message: {
+        zh: '给指定 QQ 消息贴表情回应（emoji_like），不产生多余文字气泡。',
+        en: 'Adds a QQ emoji reaction to a specific message without sending a chat bubble.',
+      },
+      astrbot_recall_message: {
+        zh: '撤回 Coo 自己在 2 分钟内通过本桥发出的消息。',
+        en: 'Recalls a message sent by Coo through this bridge within the last 2 minutes.',
+      },
       astrbot_call_tool: {
         zh: '调用 AstrBot 已授权的工具。平台轮次使用发言者身份，Coo 对话需要单独授权的主人身份。',
         en: 'Calls an authorized AstrBot tool as the platform sender or, in Coo chat, as the separately authorized owner.',

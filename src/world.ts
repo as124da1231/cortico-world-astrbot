@@ -268,6 +268,12 @@ export const ASTRBOT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
             'Group or channel only. Platform user IDs, for example ["123456789"]; QQ "all" mentions ' +
             'everyone when worlds.astrbot.allowAtAll is on (no panel toggle yet). Ignored in private chats.',
         },
+        faces: {
+          type: 'array',
+          items: { type: 'integer', minimum: 0, maximum: 1000 },
+          maxItems: 5,
+          description: 'Optional QQ native yellow face IDs (0-1000) to include in the same message bubble.',
+        },
       },
       required: [],
     },
@@ -321,7 +327,8 @@ export const ASTRBOT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       'Available media in a selected quote or forward is retrieved by default. If only entries are returned, ' +
       'read the matching nested path to obtain the media or the reason it could not be fetched. ' +
       'To retrieve the original QQ voice file, select its exact component and set audio_file to true. ' +
-      'Use the returned offset for more entries. In an AstrBot turn only the current conversation can be read.',
+      'Use the returned offset for more entries. In an AstrBot turn only the current conversation can be read, ' +
+      'except in an authorized full-mode admin private turn.',
     tags: ['read'],
     parameters: {
       type: 'object',
@@ -336,9 +343,40 @@ export const ASTRBOT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
         include_media: { type: 'boolean', description: 'Read available original attachments (default true). Set false for structure and text only.' },
         audio_file: { type: 'boolean', description: 'Fetch the selected voice component as a file, even if a transcript exists.' },
         conv_kind: { type: 'string', enum: ['group', 'private'] },
-        conv_id: { type: 'string', description: 'Specify the QQ conversation when reading outside a QQ turn.' },
+        conv_id: { type: 'string', description: 'Specify the QQ conversation (full UMO or unique group name) when reading outside the current conversation.' },
       },
       required: ['message_id', 'path'],
+    },
+  },
+  {
+    name: 'astrbot_react_message',
+    description:
+      'Add a QQ emoji reaction (emoji_like) to a specific message #id in an authorized QQ conversation without sending a text bubble.',
+    tags: ['act'],
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        message_id: { type: 'string', description: 'Target platform message ID, without #.' },
+        emoji_id: { type: 'string', description: 'Numeric QQ face/emoji ID (e.g. "76" for thumbs-up, "66" for heart).' },
+        conv_id: { type: 'string', description: 'Optional target UMO or unique group name when outside that conversation.' },
+      },
+      required: ['message_id', 'emoji_id'],
+    },
+  },
+  {
+    name: 'astrbot_recall_message',
+    description:
+      'Recall a message sent by Coo herself through this bridge within the last 2 minutes. Cannot recall other people’s messages.',
+    tags: ['act'],
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        message_id: { type: 'string', description: 'Optional platform message ID to recall; defaults to the last message Coo sent in that conversation.' },
+        conv_id: { type: 'string', description: 'Optional target UMO or unique group name; defaults to the current conversation.' },
+      },
+      required: [],
     },
   },
 ];
@@ -421,6 +459,7 @@ export class AstrbotWorld implements World {
   private turnStartedAt = 0;
   /** 这一轮最后投递的 QQ 会话；状态工具用。 */
   private turnConv?: Conv;
+  private turnIsAdminPrivate = false;
   /** 最近一条真正的人话消息；状态工具用来说清「最近一条从哪来」。 */
   private lastInbound?: { conv: Conv; sender: string; ts: string };
 
@@ -466,7 +505,7 @@ export class AstrbotWorld implements World {
     const chat = [this.sendMessageTool(), this.historyTool(), this.readComponentTool()];
     if (this.driver) this.toolsMounted = true;
     const mode = this.opts.restart ? this.toolMode : this.driver?.mode;
-    return mode === 'full' ? [...chat, this.statusTool(), this.callToolDef()] : chat;
+    return mode === 'full' ? [...chat, this.statusTool(), this.reactMessageTool(), this.recallMessageTool(), this.callToolDef()] : chat;
   }
 
   private platformState() {
@@ -475,6 +514,7 @@ export class AstrbotWorld implements World {
       enabled: this.opts.cfg.enabled !== false,
       connected: this.connected,
       platformRoutes: this.connected ? this.driver?.platformRoutes ?? null : null,
+      ...(this.connected && this.driver?.health ? { health: this.driver.health, processing: this.queueBusy || !!this.turnChannel } : {}),
     };
   }
 
@@ -528,6 +568,10 @@ export class AstrbotWorld implements World {
       invoke: async (panel, method, args) => {
         if (panel === 'platforms' && method === 'state') return this.platformState();
         if (panel === 'connection') {
+          if (method === 'probe') {
+            if (!this.connected || !this.driver?.probe) throw new Error('当前桥不可用');
+            return { elapsedMs: await this.driver.probe() };
+          }
           if (method === 'state') return this.connectionState();
           if (method === 'save-connection') {
             const draft = args[0] as Record<string, unknown> | undefined;
@@ -903,6 +947,11 @@ export class AstrbotWorld implements World {
     // 会话、消息 id、时间都只从人话取；通知不能当发送目标或工具身份。
     this.turnConv = convOfEvent(lastHuman);
     this.turnMsgId = String(lastHuman.meta?.message_id ?? '');
+    const meta = lastHuman.meta as { isAdminPrivate?: boolean } | undefined;
+    this.turnIsAdminPrivate = Boolean(
+      this.turnConv?.kind === 'private' &&
+      (typeof meta?.isAdminPrivate === 'boolean' ? meta.isAdminPrivate : false),
+    );
 
     if (first) {
       const c = this.turnConv;
@@ -918,6 +967,7 @@ export class AstrbotWorld implements World {
   private clearTurn(): void {
     this.turnChannel = undefined;
     this.turnConv = undefined;
+    this.turnIsAdminPrivate = false;
     this.turnMsgId = '';
     this.turnMultiConv = false;
     this.turnChannelAt = 0;
@@ -957,6 +1007,11 @@ export class AstrbotWorld implements World {
    * 工具/发送开始时若这一轮仍然有效，就把 TTL 起点推到现在。
    * 过期轮次不会被复活。
    */
+
+  private canCrossConversationInTurn(): boolean {
+    return this.qqTurnActive() && this.turnIsAdminPrivate && this.modeFor(this.turnConv) === 'full';
+  }
+
   private touchTurn(): void {
     if (this.qqTurnActive()) this.turnChannelAt = Date.now();
   }
@@ -1121,6 +1176,7 @@ export class AstrbotWorld implements World {
             ...(isNotice ? {} : { body }),
             mentioned,
             owner: isOwner,
+            isAdminPrivate: msg.isAdminPrivate === true,
             notice: isNotice,
             ...(msg.imageErrors ? { image_errors: msg.imageErrors } : {}),
             ...(msg.segments?.length ? { segments: msg.segments } : {}),
@@ -1292,9 +1348,16 @@ export class AstrbotWorld implements World {
         const text = typeof args.text === 'string' ? args.text.trim() : '';
         const handle = typeof args.image === 'string' ? args.image.trim() : '';
         const voice = args.voice === true;
-        if (!text && !handle) return { text: '没有正文也没有图片，未发送。', failed: true };
+        let faces: number[] = [];
+        if (args.faces !== undefined && args.faces !== null) {
+          if (!Array.isArray(args.faces) || args.faces.length > 5 || args.faces.some(f => typeof f !== 'number' || !Number.isInteger(f) || f < 0 || f > 1000)) {
+            return { text: 'faces 必须是最多 5 个 0–1000 的 QQ 表情 ID 整数数组，未发送。', failed: true };
+          }
+          faces = [...args.faces];
+        }
+        if (!text && !handle && faces.length === 0) return { text: '没有正文也没有图片（或原生表情），未发送。', failed: true };
         if (voice && !text) return { text: '语音需要正文，未发送。', failed: true };
-        if (voice && handle) return { text: '语音和图片不能是同一条消息，未发送。', failed: true };
+        if (voice && (handle || faces.length > 0)) return { text: '语音不能与图片或原生表情放在同一条消息，未发送。', failed: true };
 
         // 目标：QQ 轮次可以省略，回触发会话；其他轮次必须显式指定。
         const explicitTarget = (args.conv_id != null && args.conv_id !== '')
@@ -1333,7 +1396,8 @@ export class AstrbotWorld implements World {
         }
 
         // 发送必须是桥见过的会话：没有 UMO 的显式目标先拒绝，别让桥回误导性的 missing_umo。
-        const picked = this.pickConv(args, { requireUmo: true, bound: qqTurn ? this.turnConv : undefined });
+        const crossAllowed = this.canCrossConversationInTurn();
+        const picked = this.pickConv(args, { requireUmo: true, bound: qqTurn && !crossAllowed ? this.turnConv : undefined, fallbackConv: qqTurn ? this.turnConv : undefined });
         if (picked.error) {
           this.host?.log.warn('QQ 出口被拒：会话参数不合法或桥没见过该会话', { error: picked.error });
           return { text: picked.error, failed: true };
@@ -1351,7 +1415,7 @@ export class AstrbotWorld implements World {
         }
 
         const route = driver.platformRoutes?.find(route => route.id === conv.umo?.split(':', 1)[0]);
-        if (route?.replyTextOnly && (voice || handle || Array.isArray(args.at) && args.at.length > 0)) {
+        if (route?.replyTextOnly && (voice || handle || faces.length > 0 || Array.isArray(args.at) && args.at.length > 0)) {
           return { text: '该实例支持原会话文字回复。请发文字。', failed: true };
         }
         if (conv.channel && conv.channel !== 'qq' && Array.isArray(args.at) && args.at.includes('all')) {
@@ -1368,28 +1432,36 @@ export class AstrbotWorld implements World {
 
         let image: OutgoingImage | undefined;
         if (handle) {
-          if (!this.mayScreenshot(conv)) {
-            return {
-              text: '这条消息没有发图权限：只有被允许的人要截图时才能发，而且要先调 pet_cua_screenshot 拿到图。',
-              failed: true,
-            };
-          }
           const blob = this.host?.blob(handle) ?? null;
           if (!blob) return { text: '找不到附件，或这份附件已经被清理。', failed: true };
           if (!blob.mime.startsWith('image/')) return { text: '附件不是图片。', failed: true };
-          const turn = this.turnMsgId;
-          const generation = this.conversationGeneration;
-          const isReceivedImage = this.host?.store.range({ source: this.id, origin: 'external', limit: 1000 }).some(event => {
-            const source = convOfEvent(event);
-            return source?.umo === conv.umo && source?.historyScope === this.currentHistoryScope
-              && event.blobs?.some(blob => blob.handle === handle && blob.mime.startsWith('image/'));
-          });
-          if (!isReceivedImage && !(await this.opts.verifyScreenshot?.(handle, ctx, this.turnStartedAt))) {
-            return { text: '请用本会话的图片，或先调用 pet_cua_screenshot，并用本轮收到的截图回执。', failed: true };
-          }
-          if (generation !== this.conversationGeneration || turn !== this.turnMsgId || !this.mayScreenshot(conv)
-            || driver !== this.driver || ctx.signal?.aborted) {
-            return { text: '图像授权已失效。', failed: true };
+          const grantConv = qqTurn && this.turnConv ? this.turnConv : conv;
+          const allowCrossSticker = !qqTurn || crossAllowed;
+          const isObservedChatSticker = this.modeFor(conv) === 'full' && Boolean(
+            this.host?.store.range({ source: this.id, origin: 'external', limit: 1000 }).some(event => {
+              const source = convOfEvent(event);
+              const sameOrCross = allowCrossSticker || source?.umo === conv.umo;
+              return sameOrCross
+                && source?.historyScope === this.currentHistoryScope
+                && event.blobs?.some(b => b.handle === handle && b.mime.startsWith('image/'));
+            })
+          );
+          if (!isObservedChatSticker) {
+            if (!this.mayScreenshot(grantConv)) {
+              return {
+                text: '这条消息没有桌面截图发图权限：请先调 pet_cua_screenshot 拿到本轮截图，或使用本会话已收到的表情包图片。',
+                failed: true,
+              };
+            }
+            const turn = this.turnMsgId;
+            const generation = this.conversationGeneration;
+            if (!(await this.opts.verifyScreenshot?.(handle, ctx, this.turnStartedAt))) {
+              return { text: '请使用本会话已收到的表情包图片，或先调用 pet_cua_screenshot 并用本轮截图回执。', failed: true };
+            }
+            if (generation !== this.conversationGeneration || turn !== this.turnMsgId || !this.mayScreenshot(grantConv)
+              || driver !== this.driver || ctx.signal?.aborted) {
+              return { text: '图像授权已失效。', failed: true };
+            }
           }
           if (blob.bytes.byteLength > MAX_IMAGE_BYTES) {
             return {
@@ -1397,14 +1469,22 @@ export class AstrbotWorld implements World {
               failed: true,
             };
           }
-          image = { mime: blob.mime, base64: Buffer.from(blob.bytes).toString('base64') };
+          image = {
+            mime: blob.mime,
+            base64: Buffer.from(blob.bytes).toString('base64'),
+            ...(isObservedChatSticker && !this.mayScreenshot(grantConv) ? { source: 'chat_sticker' as const } : {}),
+          };
         }
 
         const replyTo = typeof args.reply_to === 'string' && args.reply_to !== '' ? args.reply_to : undefined;
         this.touchTurn();
         const actor: ToolActor | undefined = qqTurn ? undefined : { kind: 'desktop' };
+        const isCrossTurn = qqTurn && this.turnConv?.umo && conv.umo && this.turnConv.umo !== conv.umo;
         const result = await driver.send(conv, text, replyTo, image, voice, mention, {
-          turn: qqTurn ? this.turnMsgId : '', actor,
+          turn: qqTurn ? this.turnMsgId : '',
+          actor,
+          ...(isCrossTurn ? { originUmo: this.turnConv?.umo } : {}),
+          ...(faces.length > 0 ? { faces } : {}),
         });
         // 发送本身耗时不该把这一轮挤到过期；开始时就 active 才续期。
         if (qqTurn) this.turnChannelAt = Date.now();
@@ -1445,7 +1525,7 @@ export class AstrbotWorld implements World {
    */
   private pickConv(
     args: Record<string, unknown>,
-    opts: { requireUmo?: boolean; bound?: Conv } = {},
+    opts: { requireUmo?: boolean; bound?: Conv; fallbackConv?: Conv } = {},
   ): { conv?: Conv; error?: string } {
     const idArg = args.conv_id;
     let id = '';
@@ -1481,6 +1561,11 @@ export class AstrbotWorld implements World {
       const known = [...this.convs.values()].filter(c => c.umo && (c.id === id || c.umo === id) && (!kindArg || c.kind === kindArg));
       if (known.length === 1) return { conv: known[0] };
       if (known.length > 1) return { error: '多个平台有同一会话号，请指定完整 UMO。' };
+      const byName = [...this.convs.values()].filter(c => c.umo && c.name && c.name.trim() === id && (!kindArg || c.kind === kindArg));
+      if (byName.length === 1) return { conv: byName[0] };
+      if (byName.length > 1) {
+        return { error: `有多个同名会话「${id}」，请改用完整 UMO：${byName.map(c => c.umo).join('、')}` };
+      }
       return { error: '桥还没见过这个会话（没有 UMO），先让这个会话发一条消息' };
     }
 
@@ -1490,6 +1575,7 @@ export class AstrbotWorld implements World {
       const hit = this.knownMsgConv.get(key);
       if (hit) return { conv: hit };
     }
+    if (opts.fallbackConv) return { conv: opts.fallbackConv };
     return {};
   }
 
@@ -1543,7 +1629,11 @@ export class AstrbotWorld implements World {
       || (this.modeFor(this.qqTurnActive() ? this.turnConv : undefined) === 'safe' && (!this.qqTurnActive() || this.turnConv?.kind !== 'private'))) {
       return { error: '无法确认本轮的 AstrBot 读取授权。' };
     }
-    const picked = this.pickConv(args, { bound: this.qqTurnActive() ? this.turnConv : undefined });
+    const crossAllowed = this.canCrossConversationInTurn();
+    const picked = this.pickConv(args, {
+      bound: this.qqTurnActive() && !crossAllowed ? this.turnConv : undefined,
+      fallbackConv: this.qqTurnActive() ? this.turnConv : this.lastConv,
+    });
     if (!picked.conv || !this.currentHistoryScope) return picked;
     return { conv: { ...picked.conv, historyScope: this.currentHistoryScope } };
   }
@@ -1559,10 +1649,14 @@ export class AstrbotWorld implements World {
     const generation = this.conversationGeneration;
     const actor = turn ? undefined : this.ownerActor(driver);
     if (!turn && !actor) return false;
-    const reply = await driver.callTool('cortico_authorize_history', { umo: conv.umo }, turn, actor, turn ? conv.umo : undefined);
+    const isCross = Boolean(turn && this.turnConv?.umo && this.turnConv.umo !== conv.umo && this.canCrossConversationInTurn());
+    const reply = await driver.callTool(
+      'cortico_authorize_history', { umo: conv.umo }, turn, actor,
+      turn ? conv.umo : undefined, undefined, isCross ? this.turnConv?.umo : undefined,
+    );
     return reply.ok && this.connected && driver === this.driver && driver.modeRevision === revision
       && generation === this.conversationGeneration && !this.switching
-      && (!turn || (this.qqTurnActive() && this.turnMsgId === turn && this.turnConv?.umo === conv.umo));
+      && (!turn || (this.qqTurnActive() && this.turnMsgId === turn && (this.turnConv?.umo === conv.umo || isCross)));
   }
 
   private async externalRead(
@@ -1633,9 +1727,10 @@ export class AstrbotWorld implements World {
         }
         const { conv, error } = this.readTarget(args);
         if (!conv) return { text: error || '请指定这条消息所在的 AstrBot 会话。', failed: true };
+        const crossAllowed = this.canCrossConversationInTurn();
         if (this.qqTurnActive() && (!this.turnConv || this.turnMultiConv ||
-            (this.turnConv.umo && conv.umo ? this.turnConv.umo !== conv.umo :
-              this.turnConv.kind !== conv.kind || this.turnConv.id !== conv.id))) {
+            (!crossAllowed && (this.turnConv.umo && conv.umo ? this.turnConv.umo !== conv.umo :
+              this.turnConv.kind !== conv.kind || this.turnConv.id !== conv.id)))) {
           return { text: '只可查看当前会话中的组件。', failed: true };
         }
         if (!await this.authorizeRead(conv)) return { text: '该会话未获读取授权。', failed: true };
@@ -1692,13 +1787,22 @@ export class AstrbotWorld implements World {
             const generation = this.conversationGeneration;
             const actor = turn ? undefined : this.ownerActor(driver);
             if (!turn && !actor) return { text: '读取组件需要明确授权。', failed: true };
+            const isCross = Boolean(turn && this.turnConv?.umo && this.turnConv.umo !== conv.umo && crossAllowed);
             const requestId = archivedCandidate >= 0 ? quotedId! : sourceId;
             const requestPath = archivedCandidate >= 0 ? [offset + archivedCandidate + 1] : path.slice(sourceDepth);
             const request = { message_id: requestId, path: requestPath, offset: archivedCandidate >= 0 ? 0 : offset,
               include_media: includeMedia,
               ...(wantsAudio ? { audio_file: true } : {}), ...(revision ? { umo: conv.umo } : {}) };
-            const result = await driver.callTool('cortico_read_message_component', request, turn, actor, turn ? conv.umo : undefined);
-            const activeTurn = !turn || (this.qqTurnActive() && this.turnMsgId === turn && this.turnConv?.umo === conv.umo);
+            const result = await driver.callTool(
+              'cortico_read_message_component',
+              request,
+              turn,
+              actor,
+              turn ? conv.umo : undefined,
+              undefined,
+              isCross ? this.turnConv?.umo : undefined,
+            );
+            const activeTurn = !turn || (this.qqTurnActive() && this.turnMsgId === turn && (this.turnConv?.umo === conv.umo || isCross));
             if (!result.ok || driver !== this.driver || driver.modeRevision !== revision ||
                 generation !== this.conversationGeneration || ctx.signal?.aborted || this.switching || !activeTurn) {
               return { text: result.note || result.error || '读取授权已失效。', failed: true };
@@ -1739,6 +1843,89 @@ export class AstrbotWorld implements World {
     };
   }
 
+
+  private reactMessageTool(): ToolDef {
+    return {
+      ...ASTRBOT_TOOL_DECLS[4],
+      handler: async (args) => {
+        if (this.switching) return { text: '正在切换连接，请稍后再试。', failed: true };
+        if (this.turnMultiConv) return { text: '本轮收到多个会话消息，无法自动确认目标会话。', failed: true };
+        const qqTurn = this.qqTurnActive();
+        if (this.queueBusy && !qqTurn) return { text: '当前有待处理的平台消息，请稍后再试。', failed: true };
+        if (this.turnExpired()) return { text: '这一轮的会话已过期，无法执行操作。', failed: true };
+        if (qqTurn && !this.turnMsgId) return { text: '缺少触发消息标识，无法执行操作。', failed: true };
+        const driver = this.driver;
+        if (!driver?.connected) return { text: '与 AstrBot 桥的连接未建立。', failed: true };
+        const msgId = typeof args.message_id === 'string' ? args.message_id.trim().replace(/^#/, '') : '';
+        const emojiId = typeof args.emoji_id === 'string' ? args.emoji_id.trim() : '';
+        if (!msgId || !/^\d+$/.test(emojiId)) return { text: '请提供有效的消息号和数字表情 ID。', failed: true };
+        const cross = this.canCrossConversationInTurn();
+        const picked = this.pickConv(args, {
+          requireUmo: true,
+          bound: qqTurn && !cross ? this.turnConv : undefined,
+          fallbackConv: qqTurn ? this.turnConv : undefined,
+        });
+        if (!picked.conv?.umo) return { text: picked.error || '请指定目标 QQ 会话。', failed: true };
+        if (this.modeFor(qqTurn ? this.turnConv : picked.conv) === 'safe' || this.modeFor(picked.conv) === 'safe') {
+          return { text: '安全模式下不允许贴表情。', failed: true };
+        }
+        const turn = qqTurn ? this.turnMsgId : '';
+        const actor = qqTurn ? undefined : this.ownerActor(driver);
+        if (!turn && !actor) return { text: '当前轮次未获贴表情授权。', failed: true };
+        const isCross = Boolean(turn && this.turnConv?.umo && this.turnConv.umo !== picked.conv.umo);
+        this.touchTurn();
+        const res = await driver.callTool(
+          'cortico_react_message',
+          { umo: picked.conv.umo, message_id: msgId, emoji_id: emojiId },
+          turn, actor, picked.conv.umo, undefined, isCross ? this.turnConv?.umo : undefined,
+        );
+        if (qqTurn) this.turnChannelAt = Date.now();
+        if (!res.ok) return { text: `贴表情失败：${res.note || res.error || '未知原因'}`, failed: true };
+        return { text: res.result || `已对消息 #${msgId} 贴上表情 ${emojiId}。` };
+      },
+    };
+  }
+
+  private recallMessageTool(): ToolDef {
+    return {
+      ...ASTRBOT_TOOL_DECLS[5],
+      handler: async (args) => {
+        if (this.switching) return { text: '正在切换连接，请稍后再试。', failed: true };
+        if (this.turnMultiConv) return { text: '本轮收到多个会话消息，无法自动确认目标会话。', failed: true };
+        const qqTurn = this.qqTurnActive();
+        if (this.queueBusy && !qqTurn) return { text: '当前有待处理的平台消息，请稍后再试。', failed: true };
+        if (this.turnExpired()) return { text: '这一轮的会话已过期，无法执行操作。', failed: true };
+        if (qqTurn && !this.turnMsgId) return { text: '缺少触发消息标识，无法执行操作。', failed: true };
+        const driver = this.driver;
+        if (!driver?.connected) return { text: '与 AstrBot 桥的连接未建立。', failed: true };
+        const msgId = typeof args.message_id === 'string' ? args.message_id.trim().replace(/^#/, '') : '';
+        const cross = this.canCrossConversationInTurn();
+        const picked = this.pickConv(args, {
+          requireUmo: true,
+          bound: qqTurn && !cross ? this.turnConv : undefined,
+          fallbackConv: qqTurn ? this.turnConv : undefined,
+        });
+        if (!picked.conv?.umo) return { text: picked.error || '请指定要撤回消息所在的 QQ 会话。', failed: true };
+        if (this.modeFor(qqTurn ? this.turnConv : picked.conv) === 'safe' || this.modeFor(picked.conv) === 'safe') {
+          return { text: '安全模式下不允许撤回消息。', failed: true };
+        }
+        const turn = qqTurn ? this.turnMsgId : '';
+        const actor = qqTurn ? undefined : this.ownerActor(driver);
+        if (!turn && !actor) return { text: '当前轮次未获撤回授权。', failed: true };
+        const isCross = Boolean(turn && this.turnConv?.umo && this.turnConv.umo !== picked.conv.umo);
+        this.touchTurn();
+        const res = await driver.callTool(
+          'cortico_recall_message',
+          { umo: picked.conv.umo, ...(msgId ? { message_id: msgId } : {}) },
+          turn, actor, picked.conv.umo, undefined, isCross ? this.turnConv?.umo : undefined,
+        );
+        if (qqTurn) this.turnChannelAt = Date.now();
+        if (!res.ok) return { text: `撤回失败：${res.note || res.error || '未知原因'}`, failed: true };
+        return { text: res.result || '已撤回刚才发出的消息。' };
+      },
+    };
+  }
+
   private statusTool(): ToolDef {
     return {
       ...ASTRBOT_TOOL_DECLS[1],
@@ -1747,13 +1934,27 @@ export class AstrbotWorld implements World {
           || this.modeFor(this.qqTurnActive() ? this.turnConv : undefined) !== 'full') {
           return { text: '当前轮次没有查看 AstrBot 状态的权限。', failed: true };
         }
+        const seenLines = this.convs.size === 0
+          ? ['见过的会话：无']
+          : [
+              '见过的会话（跨会话指定 conv_id 时请填完整 umo 或唯一群名）：',
+              ...[...this.convs.values()].map(c => `- ${c.kind === 'group' ? '群' : '私聊'}「${c.name ?? c.id}」id=${c.id}${c.umo ? ` umo=${c.umo}` : ''}`),
+            ];
         const active = this.qqTurnActive() ? this.turnConv : undefined;
         if (active) {
           const instance = active.umo?.split(':', 1)[0] ?? '';
           const tools = this.toolList.map(t => `- ${t.name}${t.sig ? `(${t.sig})` : ''}：${t.desc ?? ''}`);
           const name = active.name ?? active.id;
-          return this.externalRead(ctx, [`当前 AstrBot 实例 ${instance} · ${active.kind === 'private' ? '私聊' : '群聊或频道'}「${name}」`,
-            '工具按当前发件人及 AstrBot 配置授权。', ...tools].join('\n'), active);
+          const crossNote = this.canCrossConversationInTurn()
+            ? '当前为管理员私聊轮次，可按下方 umo 或唯一群名跨群读取历史与主动发送消息。'
+            : '当前为普通会话轮次，仅操作本会话。';
+          return this.externalRead(ctx, [
+            `当前 AstrBot 实例 ${instance} · ${active.kind === 'private' ? '私聊' : '群聊或频道'}「${name}」${active.umo ? ` (umo=${active.umo})` : ''}`,
+            crossNote,
+            '工具按当前发件人及 AstrBot 配置授权。',
+            ...tools,
+            ...(this.canCrossConversationInTurn() ? seenLines : []),
+          ].join('\n'), active);
         }
         const cfg = this.opts.cfg;
         const lines: string[] = [];
@@ -1808,14 +2009,7 @@ export class AstrbotWorld implements World {
             ? `可用工具（${this.toolList.length}）：\n${this.toolList.map(t => `- ${t.name}${t.sig ? `(${t.sig})` : ''}：${t.desc ?? ''}`).join('\n')}`
             : '可用工具：桥那边一个都没启用',
         );
-        if (this.convs.size === 0) {
-          lines.push('见过的会话：无');
-        } else {
-          lines.push('见过的会话：');
-          for (const c of this.convs.values()) {
-            lines.push(`- ${c.kind === 'group' ? '群' : '私聊'}「${c.name ?? c.id}」id=${c.id}`);
-          }
-        }
+        lines.push(...seenLines);
         return this.externalRead(ctx, lines.join('\n'), undefined, [], 'astrbot-tool');
       },
     };
